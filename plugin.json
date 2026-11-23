@@ -9,7 +9,7 @@
       "utility",
       "performance"
     ],
-    "description": "Unofficial Decky frontend for Handheld Daemon (HHD): power, fan, RGB, controller and performance overlay controls on SteamOS. Requires a running HHD backend. Verified on ROG Ally.",
+    "description": "Unofficial Decky frontend for Handheld Daemon (HHD): power, fan, RGB, screen color, touch gestures and performance overlay controls on SteamOS. Requires a running HHD backend. Verified on ROG Ally.",
     "image": "https://raw.githubusercontent.com/JasperJz/hhd-decky-steamos-ally/main/assets/store-banner.png"
   }
 }

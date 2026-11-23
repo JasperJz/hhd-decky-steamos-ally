@@ -1,0 +1,6 @@
+/* Relevant native rules observed in Steam QuickAccess on the test device.
+   Loaded AFTER plugin styles in the preview to exercise cascade precedence. */
+button.DialogButton { box-sizing:content-box; display:block; width:100%; line-height:32px; overflow:visible; }
+button.cXzBZxhPBl7fZs9LODEnc.DialogButton { margin:0; padding:10px 24px; min-width:160px; }
+button.cXzBZxhPBl7fZs9LODEnc.DialogButton:enabled { font-size:16px; line-height:20px; border-radius:2px; box-sizing:border-box; }
+button.cXzBZxhPBl7fZs9LODEnc.DialogButton:enabled.gpfocus { background:#fff; color:#23262e; outline:none; }

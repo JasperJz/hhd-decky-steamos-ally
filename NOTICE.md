@@ -11,3 +11,5 @@
 发布 ZIP 内包含本 NOTICE、插件 LICENSE 和 `licenses/` 中的上游许可证副本。
 
 本仓库的开发与文档过程使用了 LLM 辅助生成和修改部分代码与文本；发布内容以仓库源码为准。
+
+`tests/fixtures/hhd_uinput_close_4_1_12.py.txt` 是从实机 HHD 4.1.12 提取、未修改的 `UInputDevice.close` 方法；`maintenance/install_input_cache.py` 包含针对该方法的修改片段。这些部分遵循 HHD 的 LGPL-2.1-or-later，见 `licenses/hhd-LICENSE`。

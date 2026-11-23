@@ -1,34 +1,250 @@
 import tempfile
-import time
 import unittest
 from pathlib import Path
-from mako_hud import parse_sample, read_live, format_sample
+from mako_hud import FrameMetricsReader, RECORD, MAGIC, format_sample
 
 
 class MakoHUDTests(unittest.TestCase):
-    fixed = 'MAKO Renderer: present diagnostics: operation=fixed-plan base_fps=30 observed_output_fps=117 multiplier=4\n'
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+        self.now = 10_000_000_000
+        self.alive = True
+        self.reader = FrameMetricsReader(self.root, live=lambda _: self.alive, clock=lambda: self.now, focus=lambda: 100)
 
-    def test_combined_display_never_returns_empty_output(self):
-        self.assertEqual(format_sample(parse_sample(self.fixed)), 'INPUT 30')
-        self.assertEqual(format_sample(None), 'INPUT --')
+    def write(self, inputs=10, generated=20, output=30, stamp=None, pid=100, context=7, seq=2, area=1920):
+        path = self.root / f'{pid}-200-frame-generation-{context}.json.frames'
+        path.write_bytes(RECORD.pack(MAGIC, 1, seq, pid, 200, context,
+                                    self.now if stamp is None else stamp, inputs, generated, output, 0, 0))
+        Path(str(path)[:-7]).write_text('{"spatial_scaling":{"source_width":'+str(area)+',"source_height":1080}}')
+        return path
 
-    def test_counts_are_not_multiplied(self):
-        sample = parse_sample(self.fixed)
-        self.assertEqual((sample['base'], sample['output']), (30, 117))
-        self.assertIsNone(parse_sample(self.fixed.replace('117', 'nan')))
+    def test_rates_from_actual_counters_not_multiplier_or_target(self):
+        self.write()
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        self.now += 1_000_000_000
+        self.write(inputs=40, generated=107, output=147, seq=4)
+        sample = self.reader.read()
+        self.assertEqual((sample['base'], sample['generated'], sample['output']), (30, 87, 117))
+        self.assertEqual(format_sample(sample), 'INPUT 30 -> OUT 117')
 
-    def test_adaptive_uses_recorded_interval(self):
-        sample = parse_sample('MAKO Renderer: present diagnostics: operation=adaptive-plan base_fps=41 target_fps=120 requested_interval_samples=90 requested_interval_mean_ms=10')
-        self.assertEqual(sample['output'], 100)
-        self.assertEqual(sample['kind'], 'FG req')
+    def test_missing_disabled_exit_and_stale_are_not_zero_or_old_fps(self):
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 20, 60, seq=4)
+        self.assertEqual(self.reader.read()['output'], 30)  # active MAKO, FG off
+        self.now += 5_000_000_000
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT --')
+        self.alive = False
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
 
-    def test_historical_samples_and_stale_samples_are_hidden(self):
-        with tempfile.TemporaryDirectory() as folder:
-            log, cache = Path(folder)/'log', Path(folder)/'cache'
-            log.write_text(self.fixed)
-            now = time.time()
-            self.assertIsNone(read_live(log, cache, now))
-            with log.open('a') as f:
-                f.write(self.fixed)
-            self.assertEqual(read_live(log, cache, now)['output'], 117)
-            self.assertIsNone(read_live(log, cache, now+5))
+    def test_pid_reuse_context_recreation_and_counter_reset_warm_up(self):
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['base'], 30)
+        for p in self.root.glob('*'):
+            p.unlink()
+        self.now += 1_000_000_000
+        self.write(1, 0, 1, context=8)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        self.now += 1_000_000_000
+        self.write(0, 0, 0, context=8, seq=4)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+
+    def test_partial_odd_sequence_wrong_identity_and_foreign_schema_ignored(self):
+        p = self.write(seq=3)
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+        p.write_bytes(b'partial')
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+        p = self.write()
+        data = list(RECORD.unpack(p.read_bytes()))
+        data[3] = 999
+        p.write_bytes(RECORD.pack(*data))
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+        data[3] = 100
+        data[1] = 99
+        p.write_bytes(RECORD.pack(*data))
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+
+    def test_primary_surface_selected_without_adding_multiple_contexts(self):
+        self.write(context=7, area=1920)
+        self.write(context=8, area=128)
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, context=7, seq=4, area=1920)
+        self.write(130, 20, 150, context=8, seq=4, area=128)
+        sample = self.reader.read()
+        self.assertEqual((sample['context'], sample['base']), (7, 30))
+
+    def test_non_mako_foreground_does_not_display_background_game(self):
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['base'], 30)
+        self.reader.focus = lambda: 999
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
+
+    def test_resume_discards_pre_sleep_sample_even_when_monotonic_clock_paused(self):
+        wall = [100_000_000_000]
+        self.reader.wall_clock = lambda: wall[0]
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        wall[0] += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['base'], 30)
+        wall[0] += 60_000_000_000
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+
+    def test_focused_pid_falls_back_to_session_user_when_x_denies_root(self):
+        import subprocess
+        from unittest import mock
+        import mako_hud
+        reply = ('GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 69206017\n'
+                 'GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = '
+                 '69206017, 3561900974, 44954, 31457333, 769, 2945\n')
+
+        class Denied(subprocess.CalledProcessError):
+            def __init__(self):
+                super().__init__(1, 'xprop')
+
+        def denied(command, **kwargs):
+            raise Denied()
+
+        def granted(command, **kwargs):
+            # Any privilege helper forwarding the exact xprop query is fine;
+            # setpriv is preferred when a pwd database is importable.
+            self.assertIn(command[0], ('setpriv', 'runuser'), command)
+            self.assertEqual(command[-2:], ['GAMESCOPE_FOCUSED_WINDOW', 'GAMESCOPE_FOCUSABLE_WINDOWS'])
+            self.assertIn('xprop', command)
+            return subprocess.CompletedProcess(command, 0, stdout=reply)
+
+        with mock.patch.object(mako_hud.subprocess, 'run', side_effect=denied):
+            self.assertEqual(mako_hud._focused_pid(), 0)
+
+        def deny_bare_then_grant(command, **kwargs):
+            if command[0] == 'xprop':
+                raise Denied()
+            return granted(command, **kwargs)
+
+        with mock.patch.object(mako_hud.subprocess, 'run', side_effect=deny_bare_then_grant):
+            self.assertEqual(mako_hud._focused_pid(), 44954)
+
+    def test_counter_timestamp_slightly_ahead_of_sample_clock_is_measured(self):
+        # The focus xprop query runs between taking the sample clock and
+        # reading the counters, so a live writer can sit just past that mark.
+        self.write(stamp=self.now + 500_000_000)
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4, stamp=self.now + 500_000_000)
+        sample = self.reader.read()
+        self.assertEqual(sample['status'], 'measured')
+        self.assertEqual(format_sample(sample), 'INPUT 30 -> OUT 90')
+        # A far-future timestamp stays rejected as unusable data.
+        self.now += 1_000_000_000
+        self.write(50, 90, 130, seq=6, stamp=self.now + 30_000_000_000)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+
+    def test_status_json_with_non_object_shapes_does_not_terminate_sampling(self):
+        shapes = ('[]', '{"spatial_scaling": null}', '{"spatial_scaling": [1920, 1080]}',
+                  '"text"', '{"spatial_scaling": {"source_width": "1920", "source_height": 1080}}')
+        for bad in shapes:
+            for existing in self.root.iterdir():
+                existing.unlink()
+            self.reader.previous.clear()
+            self.reader.samples.clear()
+            self.write()
+            (self.root / '100-200-frame-generation-7.json').write_text(bad)
+            self.reader.read()
+            self.now += 1_000_000_000
+            self.write(40, 80, 120, seq=4)
+            (self.root / '100-200-frame-generation-7.json').write_text(bad)
+            sample = self.reader.read()
+            self.assertEqual(sample['status'], 'measured', bad)
+            self.assertEqual(sample['area'], 0, bad)
+
+    def test_counter_reset_discards_cached_rate_and_warms_up_again(self):
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['status'], 'measured')
+        self.now += 1_000_000_000
+        self.write(0, 0, 0, seq=6)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        self.now += 1_000_000_000
+        self.write(30, 60, 90, seq=8)
+        sample = self.reader.read()
+        self.assertEqual((sample['status'], sample['base'], sample['output']), ('measured', 30.0, 90.0))
+
+    def test_focus_query_skipped_when_only_dead_owners_remain(self):
+        self.write()
+        self.alive = False
+        calls = []
+        self.reader.focus = lambda: calls.append(1) or 0
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+        self.assertEqual(calls, [])
+        self.alive = True
+        self.reader.focus = lambda: calls.append(1) or 0
+        self.reader.read()
+        self.assertEqual(len(calls), 1)
+
+    def test_setpriv_preferred_over_runuser_for_root_focus_query(self):
+        import subprocess
+        import sys
+        import types
+        from unittest import mock
+        import mako_hud
+        reply = ('GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 69206017\n'
+                 'GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = '
+                 '69206017, 3561900974, 44954, 31457333, 769, 2945\n')
+        fake_pwd = types.ModuleType('pwd')
+        fake_pwd.getpwnam = lambda name: types.SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        attempted = []
+
+        def routing(command, **kwargs):
+            attempted.append(command[0])
+            if command[0] == 'xprop':
+                raise subprocess.CalledProcessError(1, command)
+            self.assertEqual(command[:4], ['setpriv', '--reuid=1000', '--regid=1000', '--init-groups'], command)
+            self.assertEqual(command[4], '--')
+            return subprocess.CompletedProcess(command, 0, stdout=reply)
+
+        with mock.patch.dict(sys.modules, {'pwd': fake_pwd}), \
+                mock.patch.object(mako_hud.subprocess, 'run', side_effect=routing):
+            self.assertEqual(mako_hud._focused_pid(), 44954)
+        self.assertEqual(attempted, ['xprop', 'setpriv'])
+
+    def test_counter_regression_clears_rate_even_in_tiny_window(self):
+        # Two snapshots less than the 0.25 s rate window apart must still
+        # invalidate a cached rate when the counters moved backwards.
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['status'], 'measured')
+        self.now += 100_000_000
+        self.write(0, 0, 0, seq=6)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        self.now += 1_000_000_000
+        self.write(30, 60, 90, seq=8)
+        sample = self.reader.read()
+        self.assertEqual((sample['status'], sample['base'], sample['output']), ('measured', 30.0, 90.0))
+
+    def test_reset_drops_history_for_clean_warmup(self):
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['status'], 'measured')
+        self.reader.reset()
+        self.assertEqual(self.reader.previous, {})
+        self.assertEqual(self.reader.samples, {})
+        self.assertIsNone(self.reader.last_clock)
+        self.assertEqual(self.reader.read()['status'], 'waiting')

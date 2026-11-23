@@ -1,14 +1,15 @@
 """Manage the existing MangoApp HUD, without changing game launch options."""
 import os
+import sys
 import asyncio
-from mako_hud import read_live, format_sample
+from mako_hud import FrameMetricsReader, format_sample
 import subprocess
 import threading
 from pathlib import Path
 
 # Display options only; no arbitrary commands or frame limit/driver changes.
 GROUPS = {
-    '帧率与画面': [('mako_fps','INPUT 原始帧率'),('fps','FPS 当前帧率'),('frametime','帧时间'),('frame_timing','帧时间曲线'),('frame_count','累计帧数'),('fps_metrics','平均帧率与 1% Low'),('histogram','帧时间直方图'),('refresh_rate','屏幕刷新率'),('resolution','分辨率'),('show_fps_limit','帧率上限'),('present_mode','呈现模式'),('hdr','HDR 状态'),('fsr','Gamescope FSR 状态'),('debug','Gamescope 帧时间与延迟图')],
+    '帧率与画面': [('mako_fps','MAKO 输入 / 输出帧率'),('fps','FPS 当前帧率'),('frametime','帧时间'),('frame_timing','帧时间曲线'),('frame_count','累计帧数'),('fps_metrics','平均帧率与 1% Low'),('histogram','帧时间直方图'),('refresh_rate','屏幕刷新率'),('resolution','分辨率'),('show_fps_limit','帧率上限'),('present_mode','呈现模式'),('hdr','HDR 状态'),('fsr','Gamescope FSR 状态'),('debug','Gamescope 帧时间与延迟图')],
     'CPU': [('cpu_stats','CPU 使用率'),('cpu_temp','CPU 温度'),('cpu_power','CPU 功耗'),('cpu_mhz','CPU 频率'),('core_load','各核心负载'),('core_bars','各核心柱状图')],
     'GPU': [('gpu_stats','GPU 使用率'),('gpu_temp','GPU 温度'),('gpu_junction_temp','GPU 热点温度'),('gpu_core_clock','GPU 核心频率'),('gpu_mem_clock','显存频率'),('gpu_mem_temp','显存温度'),('gpu_power','GPU 功耗'),('gpu_power_limit','GPU 功耗上限'),('gpu_voltage','GPU 电压'),('gpu_fan','GPU 风扇'),('throttling_status','降频状态'),('throttling_status_graph','降频状态曲线'),('gpu_name','GPU 名称'),('vulkan_driver','Vulkan 驱动')],
     '内存与磁盘': [('ram','内存占用'),('vram','显存占用'),('swap','交换空间'),('procmem','进程内存'),('procmem_shared','进程共享内存'),('procmem_virt','进程虚拟内存'),('io_read','进程磁盘读取'),('io_write','进程磁盘写入')],
@@ -47,24 +48,42 @@ class PerformanceHUD:
         self.lock = threading.Lock()
 
     async def sample_loop(self):
+        reader = FrameMetricsReader(Path('/home/deck/.config/mako-render/runtime-state'))
+        stopped = threading.Event()
+        publish_lock = threading.Lock()
         def sample():
-            value = read_live(Path('/home/deck/.config/mako-render/present-diagnostics.log'), FPS_TEXT.with_name('sample.json'))
-            FPS_TEXT.parent.mkdir(parents=True, exist_ok=True)
-            temporary = FPS_TEXT.with_name('fps.txt.tmp')
-            temporary.write_text(format_sample(value) + '\n')
-            os.replace(temporary, FPS_TEXT)
+            try:
+                value = reader.read()
+            except Exception:
+                # A failed read must not leave the previous rate on screen;
+                # drop differentials so the next good read warms up cleanly.
+                value = None
+                reader.reset()
+            with publish_lock:
+                if stopped.is_set():
+                    return
+                FPS_TEXT.parent.mkdir(parents=True, exist_ok=True)
+                temporary = FPS_TEXT.with_name('fps.txt.tmp')
+                temporary.write_text(format_sample(value) + '\n')
+                os.replace(temporary, FPS_TEXT)
         try:
             while True:
                 try:
                     await asyncio.to_thread(sample)
                 except OSError:
                     pass
+                except Exception as error:
+                    # One malformed context must never end the sampler; the
+                    # reader is expected to be total, so leave a trace instead.
+                    print(f'mako hud sampler error: {error!r}', file=sys.stderr)
                 await asyncio.sleep(1)
         finally:
-            try:
-                FPS_TEXT.write_text(format_sample(None) + '\n')
-            except OSError:
-                pass
+            with publish_lock:
+                stopped.set()
+                try:
+                    FPS_TEXT.write_text(format_sample(None) + '\n')
+                except OSError:
+                    pass
 
     @staticmethod
     def _reload():
@@ -90,7 +109,7 @@ class PerformanceHUD:
         return {'ok': True, 'enabled': values.get('no_display', '0') in ('0', 'false'),
                 'selected': selected,
                 'groups': [{'title': group, 'items': [{'key': key, 'label': label} for key, label in items]} for group, items in GROUPS.items()],
-                'notice': '部分指标需要硬件或游戏支持。温度、功耗等会联动开启对应 CPU/GPU 行；关闭该行会关闭其附属项。MAKO 双帧率需开启启动诊断并重启游戏；无新数据时显示 N/A。动态模式 FG req 为输出请求节奏，固定模式 FG 为提交计数，均非屏幕扫描测量。'}
+                'notice': '部分指标需要硬件或游戏支持。温度、功耗等会联动开启对应 CPU/GPU 行；关闭该行会关闭其附属项。MAKO 输入 / 输出帧率需要已部署遥测的 MAKO 引擎开发版并随游戏启动：INPUT 是游戏提交给 MAKO 的帧（可能已含游戏内部插帧），OUT 是 MAKO 向下成功提交的帧，均非屏幕实际刷新率；无遥测文件、非前台游戏、睡眠唤醒或刚启动未积累差分时显示 N/A 或 --，属正常现象。'}
 
     def update(self, changes=None, enabled=None):
         if changes is not None and (not isinstance(changes, dict) or any(k not in OPTIONS or type(v) is not bool for k, v in changes.items())):

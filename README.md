@@ -1,6 +1,6 @@
 # HHD Decky for SteamOS / ROG Ally
 
-为 SteamOS 上的 ROG Ally 整理的 Handheld Daemon（HHD）Decky 界面。使用 Steam 原生控件，通过本机 UNIX socket 访问 HHD，提供功耗、风扇、RGB、控制器、快捷键和配置管理。
+为 SteamOS 上的 ROG Ally 整理的 Handheld Daemon（HHD）Decky 界面。使用 Steam 原生控件，通过本机 UNIX socket 访问 HHD，提供功耗、风扇、RGB、触屏手势、快捷键和配置管理。
 
 这是本地维护版本，**不是 HHD 官方发布**。插件界面和硬件控制后台是两个部分：本仓库提供 Decky 插件及已测试版本的兼容性补丁，不打包 HHD 核心或 Electron 软件窗口。
 
@@ -15,16 +15,16 @@
 
 ## 功能与修复
 
-- 性能监控：独立 MangoHud 页面，57 个显示项目按帧率、CPU、GPU、内存、电池与系统分组；点击开关即写入当前 MangoApp 配置并重载，无需重启游戏。保留字体和布局，首次修改备份为 `output-hud.conf.before-hhd-manager`，重载失败恢复配置。部分指标依赖硬件／游戏支持。MAKO 原始帧率与输出帧率合并显示为 `FPS 原始 → 输出`，由单个开关控制：固定模式读取 base_fps / observed_output_fps；动态模式由记录的输出请求间隔得到 FG req，不能视为屏幕扫描帧率。需通过 mako-run 开启 MAKO_PRESENT_DIAGNOSTICS 并重新启动游戏；采样超过 4 秒未更新即显示 N/A，不回放历史日志。MAKO 更新或重建包装脚本后需重新确认诊断已开启。
+- 性能监控：独立 MangoHud 页面，57 个显示项目按帧率、CPU、GPU、内存、电池与系统分组；点击开关即写入当前 MangoApp 配置并重载，无需重启游戏。保留字体和布局，首次修改备份为 `output-hud.conf.before-hhd-manager`，重载失败恢复配置。部分指标依赖硬件／游戏支持。MAKO 输入和提交输出显示为 `INPUT 30 -> OUT 120`。需要本地 MAKO 5.0.0 帧计数扩展（schema 1），不再依赖诊断日志或倍率推算。仅采样当前前台游戏的活跃进程与主要交换链；MAKO 未加载、旧引擎没有计数接口或前台无法确认时显示 `INPUT N/A`，初始化或采样暂停时显示 `INPUT --`，系统 FPS 独立保留。这里的 OUT 是成功提交的输出，不等同于屏幕实际显示；游戏内置 FG 也可能已包含在 INPUT 中。
 
 - TDP、短时功耗上限、CPU 动态加速、GPU 频率、风扇及充电上限。
-- RGB 与控制器设置，包括后台提供的启动/充电灯效高级选项。
+- RGB 与启动/充电灯效集中在灯光页；移除独立手柄调校入口。触屏手势和上划弹出 Steam 键盘保留，手柄组合快捷键收进高级选项。只精简前端，不删除 HHD 后台的输入处理，也不改变已有映射。
 - 配置保存、应用、删除；危险动作要求第二次点击确认。
-- 11 个模块按钮切页，模块内返回；风扇与 CPU/GPU 独立分组，高级项默认收起。页面和设置状态在 Steam 快捷菜单卸载/重新挂载后保留。
+- 11 个模块按性能与续航、画面与灯光、操作与管理、维护分组，使用两列 grid、统一线条图标和设备概览卡片；每组落单入口横跨两列。子页面拦截 B 返回事件并返回模块首页；首页沿用 Decky 返回行为。切页时移交焦点，返回时聚焦刚才的入口；轮询不重置焦点。页面和设置状态在 Steam 快捷菜单卸载/重新挂载后保留。返回边界有本地回归测试，Steam 实机焦点与布局待验收。
 - 设置写入串行、滑块修改合并提交，写后等待后台读回确认。
 - 调整 TDP 自动进入自定义模式，并核对实际硬件上限；可一键固定 15W。完整配置保存不再受单次修改 64 项限制，配置应用也逐项确认。
 - 设置定义按版本缓存，常规刷新数据从约 40KB 减少至 3.7KB。
-- 只在插件页面挂载时每 4 秒读取状态，离开页面后停止轮询。
+- 只在插件页面挂载时轮询；主页和 HHD 控制页每 4 秒读取状态，调色／HUD／配置页暂停无关的 HHD 定时读取（页面挂载时仍同步一次，手动刷新保留）。只在设置定义、设置值或硬件读数变化时发布新数据，忽略每次变化的后台时间戳；离开插件后停止轮询。
 - 不常驻第二个 Electron 界面，不自行接管硬件控制循环。
 - 屏幕色彩：原生、自然增强、鲜艳（饱和度 120 / 对比度 10）、柔和鲜艳，以及手动调节。通过 Gamescope 17³ LUT 应用 SDR 调色，不主动强制 GPU 合成。
 - 调色滑块合并提交，LUT 缓存到磁盘（最多保留约 16 份）。调色恢复采用事件钩子：插件加载、Steam 启动完成、界面模式变化、游戏启动／退出和睡眠唤醒时，重新应用已启用的调色；集中到来的事件合并处理，卸载时注销钩子。无后台定时检查或周期补发；关闭调色时不发送 LUT。若事件发生时 Gamescope 尚未就绪，记录错误并等待下一个事件或手动调整，不进行定时重试。事件接口缺失时跳过该钩子，具体 Steam 版本需实机验证。
@@ -110,6 +110,26 @@ sudo /home/deck/.local/share/hhd/maintenance/repair-hhd.sh
 
 ## 测试范围与开销
 
+### 缓存手柄重连时的按键释放修复
+
+`maintenance/install_input_cache.py` 针对实机 HHD 4.1.12 修复一个已复现问题：断连时若漏掉松键事件，缓存的 uinput 节点会保留按下状态，重连后 Steam 可能把 Guide 键当作组合键。补丁在交给缓存前释放所有受支持的按键并发送同步帧，保留原设备节点；不设置长按超时，不修改用户映射。
+
+复制脚本到掌机 maintenance 目录后，用实际运行 HHD 的 venv 安装：
+
+```sh
+sudo /home/deck/.local/share/hhd/venv/bin/python maintenance/install_input_cache.py --check
+sudo /home/deck/.local/share/hhd/venv/bin/python maintenance/install_input_cache.py
+sudo systemctl restart hhd-power.service
+```
+
+安装器校验 HHD 版本和源码布局，备份原文件到 `/var/lib/hhd-trial/input-cache-uinput-original.py`，重复运行不会重复修改。后台重装后的 `repair-hhd.sh` 也会重新应用此补丁；请同步整个 maintenance 目录。只安装 Decky ZIP 不会安装后台补丁。
+
+Linux 实机回归测试：`sudo /home/deck/.local/share/hhd/venv/bin/python tools/probe_input_cache.py`。测试创建并独占隔离临时设备，验证按下 → 丢失松键 → 缓存 → 复用 → 再次按下/松开的完整路径，测试按键不会发送给 Steam。普通单元测试无需 evdev 或掌机。
+
+2026-11-15 在 ROG Ally / SteamOS 3.9.5 上，修复前实机内核回归失败（残留键码 308、316、710），修复后通过。另完成一次自动睡眠唤醒并检查无残留按键。它证明修复了缓存边界上的缺陷，尚不能排除设备固件/驱动漏报释放、其他退出卡死原因。详细记录见 [输入修复验收](docs/20261115-input-cache-verification.md)。
+
+回滚：停止 HHD，把上述备份恢复到实际 venv 的 `hhd/controller/virtual/uinput/__init__.py`，再启动 HHD；恢复前核对没有后续源码修改需要保留。
+
 ### 可选：X11 桌面游戏内键盘兼容处理
 
 当 Steam 能接收键盘命令，但全屏游戏或登录窗口遮挡屏幕键盘时，可使用 `maintenance/desktop_keyboard.py`。它仅用于 KDE/X11 桌面模式，游戏模式沿用 HHD 原来的调用路径。安装包 ZIP 不会自动安装此补丁。
@@ -141,7 +161,7 @@ sudo systemctl restart hhd-power
 
 本仓库的开发与文档过程使用了 LLM 辅助生成和修改部分代码与文本；发布内容以仓库源码为准。
 
-MAKO FPS 由 Decky 后端每秒采样并原子写入短文本，MangoHud 只执行 cat 读取，避免其约 50ms 的命令读取窗口漏读 Python 输出。仅在监控和合并 FPS 都启用时采样；关闭或卸载后停止采样。无新采样时显示 `FPS -- → --`。
+MAKO FPS 由 Decky 后端每秒采样并原子写入短文本，MangoHud 只执行 cat 读取，避免其约 50ms 的命令读取窗口漏读 Python 输出。仅在监控和合并 FPS 都启用时采样；关闭或卸载后停止采样。有效数据来自 MAKO 的内存映射计数快照；关闭、卸载或进程退出后清空，不回放旧数据。
 
 ---
 

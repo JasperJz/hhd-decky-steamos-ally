@@ -43,6 +43,9 @@ function walk(n,path='',requirements=[]){
   else if(!n.type)Object.entries(n).forEach(([k,v])=>walk(v,path?path+'.'+k:k,requirements));
 }
 walk(settings);
+// Controller emulation/calibration is intentionally absent from the streamlined
+// frontend. The two hardware lighting controls now live on the RGB page.
+cases=cases.filter(c=>!c.path.startsWith('controllers.')||/\.rgb_(boot|charging)$/.test(c.path));
 (async()=>{
  await new Promise(r=>setImmediate(r));
  assert.strictEqual(restores,1,'Plugin load must restore saved color without opening QAM');
@@ -54,8 +57,31 @@ walk(settings);
  const beforeBurst=restores;for(const callback of colorHooks.values())callback();
  await new Promise(r=>setImmediate(r));assert.strictEqual(restores,beforeBurst+1,'Event burst must coalesce');
  const beforeIdle=restores;await new Promise(r=>setTimeout(r,20));assert.strictEqual(restores,beforeIdle,'Idle must not restore');
+ // Dispatch Steam's cancel event through the actual page boundary. Without a
+ // boundary handler it bubbles to Decky and exits to the list of plugins.
+ context.__hhdNativeState.data=snapshot();context.__hhdNativeState.category='rgb';
+ states=[];refs=[];
+ let navTree=render();
+ const boundary=find(navTree,n=>n.type==='Focusable'&&typeof n.props.onCancelButton==='function');
+ assert(boundary,'Subpage must catch B before Decky exits to the plugin list');
+ let prevented=false,stopped=false;
+ boundary.props.onCancelButton({preventDefault(){prevented=true;},stopPropagation(){stopped=true;}});
+ assert(prevented&&stopped,'Cancel must not reach Decky');
+ assert.strictEqual(context.__hhdNativeState.category,'__home');
+ states=[];refs=[];navTree=render();
+ assert(!find(navTree,n=>n.props.onCancelButton),'Home must retain normal Decky back behavior');
+ console.log('PASS: subpage B stays inside plugin; home delegates back to Decky');
+ for(const category of ['tdp','__compute','__fans','rgb','__screen','__hud','shortcuts','gamemode','__profiles','hhd','__diagnostics']) {
+   context.__hhdNativeState.category=category;states=[];refs=[];
+   const page=render();const cancel=find(page,n=>n.type==='Focusable'&&n.props.onCancelButton);
+   assert(cancel,'Missing return boundary: '+category);
+   prevented=stopped=false;
+   cancel.props.onCancelButton({preventDefault(){prevented=true;},stopPropagation(){stopped=true;}});
+   assert(prevented&&stopped,category);assert.strictEqual(context.__hhdNativeState.category,'__home');
+ }
+ console.log('PASS: all 11 subpages consume cancel before leaving Decky');
  for(const c of cases){
-  states=[];refs=[];states[0]=snapshot();states[3]=c.path.startsWith('tdp.asus.fan')?'__fans':c.path.startsWith('tdp.amd_energy')?'__compute':c.path.split('.')[0];states[4]=true;refs[0]={current:states[0]};
+  states=[];refs=[];states[0]=snapshot();states[3]=c.path.startsWith('controllers.')?'rgb':c.path.startsWith('tdp.asus.fan')?'__fans':c.path.startsWith('tdp.amd_energy')?'__compute':c.path.split('.')[0];states[4]=true;
   for(const [p,v] of c.requirements)put(states[0].state,p,v);
   Object.assign(context.__hhdNativeState,{data:states[0],category:states[3],advanced:true,armed:'',busy:false});
   let tree=render(),row=find(tree,n=>n.props.key===c.wrapper);assert(row,'Missing UI control '+c.path);
@@ -85,7 +111,20 @@ walk(settings);
  let rgb=find(tree,n=>n.props['data-hhd-module']==='rgb');assert(rgb);rgb.props.onClick();states=[];refs=[];tree=render();assert.strictEqual(states[3],'rgb','Category lost after remount');
  const back=find(tree,n=>n.type==='DialogButton'&&n.children.includes('‹ 返回模块'));assert(back);back.props.onClick();
  states=[];refs=[];tree=render();assert.strictEqual(states[3],'__home');
- for(const id of ['tdp','__compute','__fans','rgb','__screen','controllers','shortcuts','gamemode','__profiles','hhd','__diagnostics'])assert(find(tree,n=>n.props['data-hhd-module']===id),id);
+ for(const id of ['tdp','__compute','__fans','rgb','__screen','__hud','shortcuts','gamemode','__profiles','hhd','__diagnostics'])assert(find(tree,n=>n.props['data-hhd-module']===id),id);
+ assert(!find(tree,n=>n.props['data-hhd-module']==='controllers'));
+ for(const title of ['性能与续航','画面与灯光','操作与管理','维护'])assert(find(tree,n=>n.type==='Focusable'&&n.props['data-hhd-grid']===title));
+ context.__hhdNativeState.data.hardware.gpu_temp='65000';states=[];refs=[];tree=render();
+ assert(find(tree,n=>n.props['data-hhd-temperature']&&n.children.includes('65')),'sysfs temperature must be converted from millidegrees');
+ context.__hhdNativeState.category='shortcuts';states=[];refs=[];tree=render();
+ const swipe=find(tree,n=>n.props.key==='shortcuts.touchscreen.bottom');assert(swipe,'Swipe-up keyboard control must remain');
+ const swipeControl=find(swipe,n=>n.type==='DropdownItem');assert(swipeControl.props.rgOptions.some(o=>o.data==='keyboard'));
+ swipeControl.props.onChange({data:'keyboard'});await new Promise(r=>setTimeout(r,8));
+ assert(writes.at(-1).some(c=>c.path==='shortcuts.touchscreen.bottom'&&c.value==='keyboard'));
+ context.__hhdNativeState.category='rgb';context.__hhdNativeState.advanced=false;states=[];refs=[];tree=render();
+ for(const key of ['rgb_boot','rgb_charging'])assert(find(tree,n=>n.props.key==='controllers.rog_ally.'+key));
+ assert(!find(tree,n=>n.props.key==='controllers.rog_ally.controller_mode'));
+ console.log('PASS: grouped home, removed input UI, migrated lighting and preserved swipe keyboard dispatch');
  console.log('PASS: button navigation, all modules, back and category persistence');
  context.__hhdNativeState.category='__profiles';states=[];refs=[];tree=render();
  const nameInput=find(tree,n=>n.type==='TextField');assert(nameInput);

@@ -1,0 +1,21 @@
+# Extracted unchanged from hhd-dev/hhd 4.1.12 controller/virtual/uinput/__init__.py.
+# LGPL-2.1-or-later; see licenses/hhd-LICENSE and NOTICE.md.
+class UInputDevice:
+    def close(self, exit: bool, in_cache: bool = False) -> bool:
+        if not in_cache and self.cache:
+            if self.motions_device:
+                name = "left motions device"
+                _cache_motions.add(self)
+            elif self.volume_keyboard:
+                name = "volume keyboard"
+                _cache_volume.add(self)
+            else:
+                name = "controller"
+                _cache.add(self)
+            logger.warning(f"Caching {name} to avoid reconnection.")
+        elif self.dev:
+            self.dev.close()
+            self.dev = None
+            self.input = None
+            self.fd = None
+        return True

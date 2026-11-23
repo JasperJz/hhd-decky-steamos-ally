@@ -92,13 +92,102 @@ class SamplerTests(unittest.IsolatedAsyncioTestCase):
             output = Path(folder) / 'fps.txt'
             hud = PerformanceHUD(Path(folder) / 'config', lambda: None)
             namespace = SimpleNamespace(performance_hud=hud, hud_task=None)
-            with patch('performance_hud.FPS_TEXT', output), patch('performance_hud.read_live', return_value={'base': 30, 'output': 117, 'kind': 'FG'}):
+            with patch('performance_hud.FPS_TEXT', output), patch('performance_hud.FrameMetricsReader') as reader:
+                reader.return_value.read.return_value = {'status': 'measured', 'base': 30, 'output': 117}
                 Plugin._sync_hud_sampler(namespace, {'enabled': True, 'selected': {'mako_fps': True}})
                 for _ in range(100):
                     if output.exists():
                         break
                     await asyncio.sleep(.01)
-                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT 30')
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT 30 -> OUT 117')
                 await Plugin._unload(namespace)
                 self.assertTrue(namespace.hud_task.done())
-                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT --')
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT N/A')
+
+    async def test_unload_prevents_late_worker_from_restoring_old_fps(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+        def blocked_read():
+            started.set()
+            release.wait(2)
+            return {'status': 'measured', 'base': 30, 'output': 120}
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'fps.txt'
+            hud = PerformanceHUD(Path(folder) / 'config', lambda: None)
+            namespace = SimpleNamespace(performance_hud=hud, hud_task=None)
+            with patch('performance_hud.FPS_TEXT', output), patch('performance_hud.FrameMetricsReader') as reader:
+                reader.return_value.read.side_effect = blocked_read
+                Plugin._sync_hud_sampler(namespace, {'enabled': True, 'selected': {'mako_fps': True}})
+                for _ in range(100):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(.01)
+                try:
+                    await Plugin._unload(namespace)
+                finally:
+                    release.set()
+                await asyncio.sleep(.05)
+                self.assertEqual(output.read_text().strip(), 'INPUT N/A')
+
+class SamplerSurvivalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unexpected_reader_error_does_not_end_sampling(self):
+        reads = []
+
+        def flaky_read():
+            reads.append(1)
+            if len(reads) == 1:
+                raise AttributeError("'list' object has no attribute 'get'")
+            return {'status': 'measured', 'base': 30, 'output': 120}
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'fps.txt'
+            hud = PerformanceHUD(Path(folder) / 'config', lambda: None)
+            namespace = SimpleNamespace(performance_hud=hud, hud_task=None)
+            with patch('performance_hud.FPS_TEXT', output), patch('performance_hud.FrameMetricsReader') as reader:
+                reader.return_value.read.side_effect = flaky_read
+                Plugin._sync_hud_sampler(namespace, {'enabled': True, 'selected': {'mako_fps': True}})
+                for _ in range(400):
+                    if output.exists() and 'OUT' in output.read_text(encoding='utf-8'):
+                        break
+                    await asyncio.sleep(.01)
+                self.assertGreaterEqual(len(reads), 2)
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT 30 -> OUT 120')
+                await Plugin._unload(namespace)
+
+    async def test_continuous_read_failures_fall_back_to_na_then_recover(self):
+        reads = []
+
+        def flaky_read():
+            reads.append(1)
+            if len(reads) < 3:
+                raise RuntimeError('telemetry gone')
+            return {'status': 'measured', 'base': 30, 'output': 120}
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'fps.txt'
+            hud = PerformanceHUD(Path(folder) / 'config', lambda: None)
+            namespace = SimpleNamespace(performance_hud=hud, hud_task=None)
+            with patch('performance_hud.FPS_TEXT', output), patch('performance_hud.FrameMetricsReader') as reader:
+                reader.return_value.read.return_value = {'status': 'measured', 'base': 30, 'output': 120}
+                Plugin._sync_hud_sampler(namespace, {'enabled': True, 'selected': {'mako_fps': True}})
+                for _ in range(200):
+                    if output.exists() and 'OUT' in output.read_text(encoding='utf-8'):
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT 30 -> OUT 120')
+                reader.return_value.read.side_effect = flaky_read
+                for _ in range(400):
+                    if output.read_text(encoding='utf-8').strip() == 'INPUT N/A':
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT N/A')
+                reader.return_value.read.reset_mock()
+                reader.return_value.read.side_effect = None
+                reader.return_value.read.return_value = {'status': 'measured', 'base': 31, 'output': 119}
+                for _ in range(400):
+                    if 'OUT 119' in output.read_text(encoding='utf-8'):
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual(output.read_text(encoding='utf-8').strip(), 'INPUT 31 -> OUT 119')
+                await Plugin._unload(namespace)
+                self.assertTrue(reader.return_value.reset.called)
