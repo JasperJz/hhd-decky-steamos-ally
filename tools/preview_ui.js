@@ -1,20 +1,73 @@
-// Render the actual home component/CSS with lightweight Decky stand-ins.
-// This checks card layout, not Steam's native controls or gamepad navigation.
-const fs=require('fs'),path=require('path'),vm=require('vm');
-const root=path.resolve(__dirname,'..'),out=path.join(root,'artifacts');
-const data={ok:true,settings:JSON.parse(fs.readFileSync(path.join(root,'tests/fixtures/schema.json'),'utf8')),state:JSON.parse(fs.readFileSync(path.join(root,'tests/fixtures/state.json'),'utf8')),hardware:{ppt_pl1_spl:'15',gpu_temp:'65000'}};
-const R={createElement:(type,props,...children)=>({type,props:props||{},children}),useState:x=>[x,()=>{}],useEffect:()=>{},useRef:x=>({current:x})};
-const D=new Proxy({definePlugin:f=>f,staticClasses:{}},{get:(o,k)=>o[k]||k});
-const plugin=vm.runInNewContext(fs.readFileSync(path.join(root,'index.js'),'utf8'),{DFL:D,SP_REACT:R,console,setTimeout,clearTimeout,__hhdNativeState:{data,category:'__home',error:'',status:'已连接',advanced:false,profiles:[],name:'Test'}})({callPluginMethod:async()=>({success:true,result:{ok:true}})});
-const escape=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
-function html(n){
- if(n==null||n===false)return '';if(Array.isArray(n))return n.map(html).join('');if(typeof n!=='object')return escape(n);
- if(typeof n.type==='function')return html(n.type(n.props));
- const tag={Focusable:'div',DialogButton:'button'}[n.type]||n.type;
- if(n.type==='DialogButton')n.props={...n.props,className:(n.props.className||'')+' DialogButton cXzBZxhPBl7fZs9LODEnc'};
- const attrs=Object.entries(n.props).filter(([k,v])=>!['key','ref','children','style'].includes(k)&&!k.startsWith('on')&&v!=null).map(([k,v])=>' '+({className:'class',strokeWidth:'stroke-width',strokeLinecap:'stroke-linecap',strokeLinejoin:'stroke-linejoin'}[k]||k)+'="'+escape(v)+'"').join('');
- return '<'+tag+attrs+'>'+html(n.children)+'</'+tag+'>';
+// Static, offline layout preview of the real plugin. Native Steam control
+// styles are loaded last so the fixture can reproduce the sidebar width bug.
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const root = path.resolve(__dirname, '..');
+const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+const source = read('index.js');
+const settings = JSON.parse(read('tests/fixtures/schema.json'));
+const nativeStyle = read('tests/fixtures/steam-dialog-button.css');
+const sensors = {
+  ppt_pl1_spl:'15', ppt_pl2_sppt:'19', ppt_fppt:'24', cpu_temp:'58300', gpu_temp:'65000',
+  fan_rpm:['2380','2450'], battery_capacity:'74', battery_status:'Discharging', charge_limit:'80',
+  battery_power_mw:13560, battery_minutes:245
+};
+const React = {
+  createElement:(type, props, ...children)=>({type,props:props||{},children}),
+  useState:value=>[value,()=>{}], useEffect:()=>{}, useRef:value=>({current:value})
+};
+const Decky = new Proxy({definePlugin:fn=>fn,staticClasses:{}},{get:(obj,key)=>obj[key]||key});
+const escape = s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
+const attributes = {className:'class',strokeWidth:'stroke-width',strokeLinecap:'stroke-linecap',strokeLinejoin:'stroke-linejoin'};
+function html(node) {
+  if(node==null||node===false)return '';
+  if(Array.isArray(node))return node.map(html).join('');
+  if(typeof node!=='object')return escape(node);
+  if(typeof node.type==='function')return html(node.type(node.props));
+  const tag={Focusable:'div',DialogButton:'button'}[node.type]||node.type;
+  const props={...node.props};
+  if(node.type==='DialogButton')props.className=(props.className||'')+' DialogButton cXzBZxhPBl7fZs9LODEnc';
+  const attrs=Object.entries(props)
+    .filter(([key,value])=>!['key','ref','children','style'].includes(key)&&!key.startsWith('on')&&value!=null)
+    .map(([key,value])=>' '+(attributes[key]||key)+'="'+escape(value)+'"').join('');
+  return '<'+tag+attrs+'>'+html(node.children)+'</'+tag+'>';
 }
-fs.mkdirSync(out,{recursive:true});
-fs.writeFileSync(path.join(out,'ui-grid-preview.html'),'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HHD grid preview</title><style>*{box-sizing:border-box}body{margin:0;background:#0e141d;font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#edf3fc}main{width:320px;margin:20px auto;background:#151e2b;border:1px solid #ffffff12;border-radius:18px;padding:16px 0 2px}header{padding:0 13px 14px;font-size:15px;font-weight:600}footer{text-align:center;font-size:10px;color:#718198;margin:16px}button{font:inherit;cursor:pointer}</style><main><header>Handheld Daemon</header>'+html(plugin.content.type())+'</main><style>'+fs.readFileSync(path.join(root,'tests/fixtures/steam-dialog-button.css'),'utf8')+'</style><footer>本地布局预览 · 非 Steam 实机截图</footer></html>');
-console.log(path.join(out,'ui-grid-preview.html'));
+
+function panel({locale='zh_CN', mode='custom', metrics, hardware=sensors}={}) {
+  const state=JSON.parse(read('tests/fixtures/state.json'));
+  state.tdp.asus.tdp_v2.mode=mode;
+  const saved={data:{ok:true,settings,state,hardware},category:'__home',uiLanguage:locale,metrics,profiles:[],name:'Test'};
+  const plugin=vm.runInNewContext(source,{DFL:Decky,SP_REACT:React,console,setTimeout,clearTimeout,__hhdNativeState:saved})(
+    {callPluginMethod:async()=>({success:true,result:{ok:true}})});
+  try {
+    return '<main lang="'+escape(locale.replace('_','-'))+'"><header>Handheld Daemon</header>'+html(plugin.content.type())+'</main>';
+  } finally {plugin.onDismount();}
+}
+
+function preview(panels) {
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>HHD · 设备概览预览</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e141d;font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#edf3fc}
+article{display:flex;gap:20px;flex-wrap:wrap;justify-content:center;align-items:flex-start;margin:20px auto}
+main{width:302px;max-width:100%;background:#151e2b;border:1px solid #ffffff12;border-radius:18px;padding:16px 0 2px}
+header{padding:0 13px 14px;font-size:15px;font-weight:600}
+aside{text-align:center;font-size:12px;color:#9cabbf;margin:18px 0}
+button{font:inherit}
+</style><aside>本地布局预览 · 模拟读数 · 非 Steam 实机截图</aside>
+<article>${panels.map(panel).join('')}</article><style>${nativeStyle}</style></html>`;
+}
+
+if(require.main===module) {
+  const compare=process.argv.includes('--compare');
+  const content=preview(compare?[
+    {locale:'zh_CN'},
+    {locale:'zh_TW',mode:'balanced',metrics:['battery_capacity','battery_status','battery_power_mw','battery_minutes']},
+    {locale:'en',mode:'performance',metrics:['ppt_pl1_spl','ppt_pl2_sppt','fan_rpm','charge_limit']}
+  ]:[{}]);
+  const out=path.join(root,'artifacts',compare?'ui-overview-preview.html':'ui-grid-preview.html');
+  fs.mkdirSync(path.dirname(out),{recursive:true});
+  fs.writeFileSync(out,content);
+  console.log(out);
+}
+module.exports={preview,sensors};

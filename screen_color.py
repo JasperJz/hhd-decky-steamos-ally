@@ -1,5 +1,6 @@
 """Event-driven Gamescope LUT control; no idle polling."""
 import asyncio
+from contextlib import suppress
 from functools import lru_cache
 import hashlib
 import json
@@ -8,6 +9,8 @@ from pathlib import Path
 import stat
 import subprocess
 
+LEGACY_SETTINGS = Path('/home/deck/homebrew/settings/Screen Colors/color.json')
+LEGACY_LUT = Path('/tmp/screen_colors_look.cube')
 DEFAULT = dict(saturation=100, contrast=0, vibrance=0, temperature=0,
                gamma=0, black=0, gain_r=100, gain_g=100, gain_b=100)
 RANGES = dict(saturation=(0, 150), contrast=(-20, 20), vibrance=(0, 40),
@@ -56,7 +59,6 @@ def cube(values):
 class ScreenColor:
     def __init__(self, directory=None):
         self.directory = Path(directory or '/home/deck/.config/hhd-decky-color')
-        self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory/'settings.json'
         self.state = dict(DEFAULT)
         self.enabled = False
@@ -64,24 +66,45 @@ class ScreenColor:
         self.error = ''
         self.lock = asyncio.Lock()
         try:
-            saved = json.loads(self.path.read_text())
-            self.state.update(validated(saved['color']))
-            self.enabled = bool(saved['enabled'])
-        except FileNotFoundError:
-            # One-time migration without changing the original plugin's files.
-            old = Path('/home/deck/homebrew/settings/Screen Colors/color.json')
-            if old.exists():
-                saved = json.loads(old.read_text())
-                self.state.update(validated({k: saved[k] for k in DEFAULT if k in saved}))
-                self.enabled = self.state != DEFAULT
-                existing = Path('/tmp/screen_colors_look.cube')
-                if existing.is_file():
-                    self.cache_path(self.state).write_bytes(existing.read_bytes())
-                self._save()
-        except (ValueError, KeyError, TypeError):
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self._load()
+        except (ValueError, RecursionError):
             self.error = '调色配置损坏，已使用原生值；请重新选择预设'
+        except OSError as exc:
+            # An unavailable color directory must not prevent the HHD plugin from loading.
+            self.error = '调色配置读写失败：' + str(exc)
+
+    def _load(self):
+        try:
+            saved = json.loads(self.path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            self._migrate()
+            return
+        if not isinstance(saved, dict) or type(saved.get('enabled')) is not bool:
+            raise ValueError('调色开关无效')
+        self.state.update(validated(saved.get('color')))
+        self.enabled = saved['enabled']
+
+    def _migrate(self):
+        # Import once, leaving Screen Colors' own files untouched.
+        try:
+            saved = json.loads(LEGACY_SETTINGS.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        if not isinstance(saved, dict):
+            raise ValueError('旧版调色配置无效')
+        state = {**DEFAULT, **validated({k: saved[k] for k in DEFAULT if k in saved})}
+        enabled = state != DEFAULT
+        # A stale look from /tmp must never become the LUT used to turn color off.
+        if enabled and LEGACY_LUT.is_file():
+            self.cache_path(state).write_bytes(LEGACY_LUT.read_bytes())
+        self._save(state, enabled)
+        self.state, self.enabled = state, enabled
 
     def cache_path(self, color):
+        if color == DEFAULT:
+            # Older versions could have imported a non-neutral LUT under the default hash.
+            return self.directory/'native.cube'
         key = hashlib.sha256(json.dumps(color, sort_keys=True).encode()).hexdigest()[:20]
         return self.directory/(key+'.cube')
 
@@ -116,11 +139,12 @@ class ScreenColor:
         p = self.cache_path(color)
         if not p.exists():
             p.write_text(cube(tuple(color.values())))
-            # Bound disk usage even after many slider positions; keep the active LUT.
+            # The committed LUT may be an imported look we cannot regenerate on rollback.
             cached = sorted(self.directory.glob('*.cube'), key=lambda f: f.stat().st_mtime)
-            for old in cached[:-16]:
-                if old != p:
-                    old.unlink()
+            keep = {p, self.cache_path(self.state if self.enabled else DEFAULT)}
+            removable = [f for f in cached if f not in keep]
+            for old in removable[:max(0, len(cached) - 16)]:
+                old.unlink()
         env = dict(os.environ)
         original = env.pop('LD_LIBRARY_PATH_ORIG', None)
         env.pop('LD_LIBRARY_PATH', None)
@@ -136,10 +160,15 @@ class ScreenColor:
             raise ValueError('Gamescope 未接受调色：' + (r.stderr or r.stdout)[:160])
         self.applied = target
 
-    def _save(self):
+    def _save(self, state, enabled):
         t = self.path.with_suffix('.tmp')
-        t.write_text(json.dumps({'enabled': self.enabled, 'color': self.state}))
-        t.replace(self.path)
+        try:
+            t.write_text(json.dumps({'enabled': enabled, 'color': state}))
+            t.replace(self.path)
+        except OSError:
+            with suppress(OSError):
+                t.unlink()
+            raise
 
     async def update(self, changes=None, preset=None, enabled=None):
         async with self.lock:
@@ -156,8 +185,18 @@ class ScreenColor:
             if preset is not None:
                 active = preset != 'native'
             await asyncio.to_thread(self._apply, state, active)
+            try:
+                await asyncio.to_thread(self._save, state, active)
+            except OSError as error:
+                self.error = '调色配置保存失败：' + str(error)
+                try:
+                    await asyncio.to_thread(self._apply, self.state, self.enabled)
+                except Exception as rollback:
+                    # Neither the saved nor the proposed look is confirmed now.
+                    self.applied = None
+                    self.error += '；恢复原调色失败：' + str(rollback)
+                raise OSError(self.error) from error
             self.state, self.enabled, self.error = state, active, ''
-            await asyncio.to_thread(self._save)
             return self.status()
 
     async def restore(self):

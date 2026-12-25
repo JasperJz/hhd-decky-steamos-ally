@@ -11,14 +11,15 @@ const snapshot=()=>({ok:true,state:clone(original),settings,sections:{tdp:'TDP',
 const R={createElement:(type,props,...children)=>({type,props:props||{},children}),useState:init=>{const i=si++;if(!(i in states))states[i]=init;return [states[i],v=>{states[i]=typeof v==='function'?v(states[i]):v;}];},useRef:init=>{const i=ri++;return refs[i]||(refs[i]={current:init});},useEffect:fn=>{fn();}};
 const D=new Proxy({definePlugin:fn=>fn,staticClasses:{Title:'title'}},{get:(o,k)=>o[k]||k});
 const context={DFL:D,SP_REACT:R,console,Set,Map,Promise,Error,JSON,Math,Number,String,Object,Array,clearTimeout,setInterval,clearInterval,setTimeout:(f,ms)=>setTimeout(f,ms===300||ms===100?0:ms)};
-const colorHooks=new Map();let restores=0,unregistered=0;
+const colorHooks=new Map(),hudCalls=[];let restores=0,unregistered=0;
 const register=name=>callback=>{colorHooks.set(name,callback);return {unregister(){unregistered++;}};};
 context.SteamClient={UI:{RegisterForStartupFinished:register('startup'),RegisterForUIModeChanged:register('mode')},GameSessions:{RegisterForAppLifetimeNotifications:register('game')},System:{RegisterForOnResumeFromSuspend:register('resume')}};
 const factory=vm.runInNewContext(fs.readFileSync(__dirname+'/../dist/index.js','utf8'),context);
 const plugin=factory({callPluginMethod:async(method,args)=>{
   if(method==='color_restore'){restores++;return {success:true,result:{ok:true}};}
   if(method==='hud'){
-    if(Object.keys(args).length)writes.push({hud:args});
+    hudCalls.push(args);
+    if(args.changes!==undefined||args.enabled!==undefined)writes.push({hud:args});
     return {success:true,result:{ok:true,enabled:args.enabled??true,notice:'test',selected:{fps:args.changes?.fps??true},groups:[{title:'帧率',items:[{key:'fps',label:'帧率'}]}]}};
   }
   if(method==='snapshot')return {success:true,result:clone(states[0]||snapshot())};
@@ -109,14 +110,48 @@ cases=cases.filter(c=>!c.path.startsWith('controllers.')||/\.rgb_(boot|charging)
  context.__hhdNativeState.category='__home';states=[];refs=[];let tree=render();
  assert(!find(tree,n=>n.type==='DropdownItem'&&n.props.label==='设置分类'));
  let rgb=find(tree,n=>n.props['data-hhd-module']==='rgb');assert(rgb);rgb.props.onClick();states=[];refs=[];tree=render();assert.strictEqual(states[3],'rgb','Category lost after remount');
- const back=find(tree,n=>n.type==='DialogButton'&&n.children.includes('‹ 返回模块'));assert(back);back.props.onClick();
+ const back=find(tree,n=>n.type==='DialogButton'&&n.props['data-hhd-back']);assert(back);back.props.onClick();
  states=[];refs=[];tree=render();assert.strictEqual(states[3],'__home');
  for(const id of ['tdp','__compute','__fans','rgb','__screen','__hud','shortcuts','gamemode','__profiles','hhd','__diagnostics'])assert(find(tree,n=>n.props['data-hhd-module']===id),id);
  assert(!find(tree,n=>n.props['data-hhd-module']==='controllers'));
- for(const title of ['性能与续航','画面与灯光','操作与管理','维护'])assert(find(tree,n=>n.type==='Focusable'&&n.props['data-hhd-grid']===title));
+ // Groups follow hhd.settings.language: fixture is 'system' (no navigator in this VM → en); switching to zh_CN must localize.
+ assert(find(tree,n=>n.type==='Focusable'&&n.props['data-hhd-grid']==='Performance & battery'),'system locale falls back to English group titles');
+ const savedLang=get(context.__hhdNativeState.data.state,'hhd.settings.language');put(context.__hhdNativeState.data.state,'hhd.settings.language','zh_CN');states=[];refs=[];tree=render();
+ for(const title of ['性能与续航','画面与灯光','操作与管理','维护'])assert(find(tree,n=>n.type==='Focusable'&&n.props['data-hhd-grid']===title),'zh_CN group title: '+title);
+ put(context.__hhdNativeState.data.state,'hhd.settings.language',savedLang);states=[];refs=[];tree=render();
  context.__hhdNativeState.data.hardware.gpu_temp='65000';states=[];refs=[];tree=render();
  assert(find(tree,n=>n.props['data-hhd-temperature']&&n.children.includes('65')),'sysfs temperature must be converted from millidegrees');
- context.__hhdNativeState.category='shortcuts';states=[];refs=[];tree=render();
+ // P0-F1: the home mode pill must be a real button that opens the TDP page.
+ const savedMode=get(context.__hhdNativeState.data.state,'tdp.asus.tdp_v2.mode'),savedPl1=context.__hhdNativeState.data.hardware.ppt_pl1_spl;
+ put(context.__hhdNativeState.data.state,'tdp.asus.tdp_v2.mode','custom');
+ states=[];refs=[];tree=render();
+ const pill=find(tree,n=>n.type==='DialogButton'&&n.props['data-hhd-mode']!==undefined);assert(pill,'Home mode pill must be clickable');
+ assert.strictEqual(pill.props['data-hhd-mode'],'custom','Pill must expose the current tdp_v2 mode');
+ pill.props.onClick();states=[];refs=[];tree=render();assert.strictEqual(states[3],'tdp','Pill must navigate to the TDP page');
+ // P0-F4: show the custom target or preset name, never a stale PL1 value.
+ context.__hhdNativeState.category='__home';states=[];refs=[];tree=render();
+ const customTarget=get(context.__hhdNativeState.data.state,'tdp.asus.tdp_v2.custom.tdp');
+ let watts=find(tree,n=>n.props['data-hhd-watts']);assert(watts,'Headline wattage must declare its source');
+ assert.strictEqual(watts.props['data-hhd-watts'],'custom');assert(watts.children.includes(String(customTarget)),'Headline must show custom.tdp ('+customTarget+'), not the PL1 readback');assert(find(watts.children,n=>n&&n.type==='small'&&n.children.includes('W')),'Custom mode carries the W unit');
+ put(context.__hhdNativeState.data.state,'tdp.asus.tdp_v2.mode','balanced');context.__hhdNativeState.data.hardware.ppt_pl1_spl='12';
+ states=[];refs=[];tree=render();watts=find(tree,n=>n.props['data-hhd-watts']);
+ const presetLabel=find(tree,n=>n.type==='DialogButton'&&n.props['data-hhd-mode']==='balanced').children[0];
+ assert.strictEqual(watts.props['data-hhd-watts'],'preset');assert(watts.children.includes(presetLabel),'Preset mode must show the preset name ('+presetLabel+'), not the frozen PL1 readback');assert(!watts.children.includes('12'),'Preset mode must not present PL1 as the headline number');assert(!find(watts.children,n=>n&&n.type==='small'),'Preset headline carries no W unit');
+ put(context.__hhdNativeState.data.state,'tdp.asus.tdp_v2.mode',savedMode);context.__hhdNativeState.data.hardware.ppt_pl1_spl=savedPl1;
+ // Both the power and shortcut pages have controls gated in code, outside schema tags.
+ const advancedToggle=tree=>find(tree,n=>n.type==='ToggleField'&&['高级选项','進階選項','Advanced'].includes(n.props.label));
+ for(const [category,expected] of [['tdp',true],['hhd',true],['__compute',false],['__fans',false],['rgb',false],['shortcuts',true],['gamemode',false]]) {
+   context.__hhdNativeState.category=category;states=[];refs=[];tree=render();
+   assert.strictEqual(!!advancedToggle(tree),expected,'Advanced toggle presence wrong on '+category);
+ }
+ console.log('PASS: clickable mode pill, source-labelled headline wattage and relevant advanced toggles');
+ context.__hhdNativeState.category='shortcuts';context.__hhdNativeState.advanced=false;states=[];refs=[];tree=render();
+ assert(!find(tree,n=>n.props.key==='shortcuts.controller.xbox_y'));
+ advancedToggle(tree).props.onChange(true);tree=render();
+ for(const path of ['shortcuts.controller.xbox_y','shortcuts.controller.allow_select'])
+   assert(find(tree,n=>n.props.key===path),'Shortcut must be reachable from its own page: '+path);
+ advancedToggle(tree).props.onChange(false);tree=render();
+ assert(!find(tree,n=>n.props.key==='shortcuts.controller.xbox_y'));
  const swipe=find(tree,n=>n.props.key==='shortcuts.touchscreen.bottom');assert(swipe,'Swipe-up keyboard control must remain');
  const swipeControl=find(swipe,n=>n.type==='DropdownItem');assert(swipeControl.props.rgOptions.some(o=>o.data==='keyboard'));
  swipeControl.props.onChange({data:'keyboard'});await new Promise(r=>setTimeout(r,8));
@@ -130,16 +165,55 @@ cases=cases.filter(c=>!c.path.startsWith('controllers.')||/\.rgb_(boot|charging)
  const nameInput=find(tree,n=>n.type==='TextField');assert(nameInput);
  nameInput.props.onChange({currentTarget:{value:'Regression Profile'}});
  tree=render();assert.strictEqual(context.__hhdNativeState.name,'Regression Profile');
- assert(find(tree,n=>n.type==='DialogButton'&&n.children.includes('保存当前设置')));
+ assert(find(tree,n=>n.type==='DialogButton'&&n.children.some(c=>['保存当前设置','儲存目前設定','Save current setup'].includes(c))));
  console.log('PASS: native TextField change event keeps profile name a string');
+ // The local preference must never submit a daemon language change.
+ const preferences=new Map();
+ context.localStorage={getItem:key=>preferences.get(key),setItem:(key,value)=>preferences.set(key,value)};
+ context.navigator={language:'zh-HK'};
+ context.__hhdNativeState.category='hhd';
+ put(context.__hhdNativeState.data.state,'hhd.settings.language','system');
+ const languageDropdown=()=>find(find(render(),n=>n.props.key==='plugin-language'),n=>n.type==='DropdownItem');
+ states=[];refs=[];
+ const writesBeforeLanguage=writes.length;
+ assert.strictEqual(languageDropdown().props.label,'外掛介面語言');
+ languageDropdown().props.onChange({data:'en'});
+ assert.strictEqual(languageDropdown().props.label,'Plugin language');
+ assert.strictEqual(languageDropdown().props.selectedOption,'en');
+ assert.strictEqual(preferences.get('hhd-decky.uiLanguage'),'en');
+ assert.strictEqual(get(context.__hhdNativeState.data.state,'hhd.settings.language'),'system');
+ // A fresh plugin context cannot rely on the old in-memory selection.
+ function coldStartLanguage(storage) {
+   const cold={DFL:D,SP_REACT:{...R,useState:v=>[v,()=>{}],useRef:v=>({current:v}),useEffect:()=>{}},
+     navigator:context.navigator,localStorage:storage,console,setTimeout,clearTimeout,
+     __hhdNativeState:{data:snapshot(),category:'hhd',name:'Test'}};
+   const fresh=vm.runInNewContext(fs.readFileSync(__dirname+'/../dist/index.js','utf8'),cold)(
+     {callPluginMethod:async()=>({success:true,result:{ok:true}})});
+   const row=find(fresh.content.type(),n=>n.props.key==='plugin-language');
+   fresh.onDismount();
+   return find(row,n=>n.type==='DropdownItem').props;
+ }
+ assert.strictEqual(coldStartLanguage(context.localStorage).selectedOption,'en');
+ assert.strictEqual(coldStartLanguage({getItem:()=> 'invalid'}).selectedOption,'auto');
+ assert.strictEqual(coldStartLanguage({getItem:()=>{throw Error('Blocked');}}).label,'外掛介面語言');
+ languageDropdown().props.onChange({data:'auto'});
+ assert.strictEqual(languageDropdown().props.label,'外掛介面語言');
+ context.localStorage.setItem=()=>{throw Error('Storage disabled');};
+ languageDropdown().props.onChange({data:'zh_CN'});
+ states=[];refs=[];
+ assert.strictEqual(languageDropdown().props.label,'插件界面语言');
+ languageDropdown().props.onChange({data:'auto'});
+ await new Promise(r=>setTimeout(r,8));
+ assert.strictEqual(writes.length,writesBeforeLanguage);
+ console.log('PASS: plugin language follows Steam, persists locally and works with storage blocked');
  context.__hhdNativeState.category='__screen';states=[];refs=[];states[0]=snapshot();
  tree=render();const panel=find(tree,n=>typeof n.type==='function'&&n.type.name==='ColorPanel');assert(panel,'Screen color page missing');
  states=[];refs=[];let mounted=false;R.useEffect=fn=>{if(!mounted){mounted=true;fn();}};
  function renderColor(){si=ri=0;return panel.type();}
  renderColor();await new Promise(r=>setTimeout(r,8));tree=renderColor();
- const preset=find(tree,n=>n.type==='DropdownItem'&&n.props.label==='预设');assert(preset);preset.props.onChange({data:'natural'});
+ const preset=find(tree,n=>n.type==='DropdownItem'&&['预设','預設','Preset'].includes(n.props.label));assert(preset);preset.props.onChange({data:'natural'});
  await new Promise(r=>setTimeout(r,8));assert.strictEqual(writes.at(-1).color.preset,'natural');
- tree=renderColor();const slider=find(tree,n=>n.type==='SliderField'&&n.props.label==='饱和度');assert(slider);
+ tree=renderColor();const slider=find(tree,n=>n.type==='SliderField'&&['饱和度','飽和度','Saturation'].includes(n.props.label));assert(slider);
  const initial=writes.length;slider.props.onChange(115);slider.props.onChange(118);
  await new Promise(r=>setTimeout(r,8));assert.strictEqual(writes.length,initial+1);assert.strictEqual(writes.at(-1).color.changes.saturation,118);
  console.log('PASS: screen-color page presets and debounced slider callbacks');
@@ -148,11 +222,13 @@ cases=cases.filter(c=>!c.path.startsWith('controllers.')||/\.rgb_(boot|charging)
  states=[];refs=[];mounted=false;
  function renderHud(){si=ri=0;return hudPanel.type();}
  renderHud();await new Promise(r=>setTimeout(r,8));tree=renderHud();
+ assert.strictEqual(hudCalls.at(-1).locale,'zh_TW','HUD must follow the resolved webview language');
  const fpsToggle=find(tree,n=>n.type==='ToggleField'&&n.props.label==='帧率');assert(fpsToggle);fpsToggle.props.onChange(false);
  await new Promise(r=>setTimeout(r,8));assert.strictEqual(writes.at(-1).hud.changes.fps,false);
  tree=renderHud();assert.strictEqual(find(tree,n=>n.type==='ToggleField'&&n.props.label==='帧率').props.checked,false);
- const visibility=find(tree,n=>n.type==='ToggleField'&&n.props.label==='显示性能监控');visibility.props.onChange(false);
+ const visibility=find(tree,n=>n.type==='ToggleField'&&['显示性能监控','顯示效能監控','Show performance overlay'].includes(n.props.label));visibility.props.onChange(false);
  await new Promise(r=>setTimeout(r,8));assert.strictEqual(writes.at(-1).hud.enabled,false);
+ assert(hudCalls.every(args=>args.locale==='zh_TW'),'HUD edits must retain the language of the panel');
  console.log('PASS: HUD module toggles dispatch, readback and visibility');
  plugin.onDismount();assert.strictEqual(unregistered,4);
  const beforeUnload=restores;for(const callback of colorHooks.values())callback();

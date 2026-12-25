@@ -1,6 +1,10 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import mako_hud
 from mako_hud import FrameMetricsReader, RECORD, MAGIC, format_sample
 
 
@@ -28,6 +32,14 @@ class MakoHUDTests(unittest.TestCase):
         sample = self.reader.read()
         self.assertEqual((sample['base'], sample['generated'], sample['output']), (30, 87, 117))
         self.assertEqual(format_sample(sample), 'INPUT 30 -> OUT 117')
+
+    def test_frame_record_is_read_as_binary_on_all_platforms(self):
+        # A valid even seqlock value contains the Windows text EOF byte.
+        self.write(seq=0x1A)
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=0x1C)
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT 30 -> OUT 90')
 
     def test_missing_disabled_exit_and_stale_are_not_zero_or_old_fps(self):
         self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
@@ -90,6 +102,48 @@ class MakoHUDTests(unittest.TestCase):
         self.reader.focus = lambda: 999
         self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
 
+    def test_unknown_focus_never_matches_pid_zero(self):
+        self.reader.focus = lambda: 0
+        self.write(pid=0)
+        self.assertEqual(self.reader.read()['status'], 'unavailable')
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4, pid=0)
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT N/A')
+
+    def test_malformed_names_do_not_consume_the_snapshot_budget(self):
+        for i in range(64):
+            (self.root / f'00bad-{i}-frame-generation-1.json.frames').touch()
+        self.write()
+        self.assertEqual(self.reader.read()['status'], 'waiting')
+        for i in range(65):
+            (self.root / f'999-200-frame-generation-{i}.json.frames').touch()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        with mock.patch.object(mako_hud, '_snapshot', wraps=mako_hud._snapshot) as snapshot:
+            self.assertEqual(format_sample(self.reader.read()), 'INPUT 30 -> OUT 90')
+            self.assertLessEqual(snapshot.call_count, 64)
+
+    def test_missing_or_zero_focused_window_cannot_select_a_placeholder(self):
+        for focused in ('', 'GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 0\n'):
+            reply = focused + 'GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = 0, 769, 100\n'
+            with mock.patch.object(mako_hud.subprocess, 'run',
+                                   return_value=subprocess.CompletedProcess([], 0, stdout=reply)):
+                self.assertEqual(mako_hud._focused_pid(), 0)
+
+    def test_delayed_poll_does_not_average_in_a_long_pause(self):
+        self.write()
+        self.reader.read()
+        self.now += 1_000_000_000
+        self.write(40, 80, 120, seq=4)
+        self.assertEqual(self.reader.read()['base'], 30)
+        # The event loop and game paused together without suspending the OS.
+        self.now += 12_000_000_000
+        self.write(70, 140, 210, seq=6)
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT --')
+        self.now += 1_000_000_000
+        self.write(100, 200, 300, seq=8)
+        self.assertEqual(format_sample(self.reader.read()), 'INPUT 30 -> OUT 90')
+
     def test_resume_discards_pre_sleep_sample_even_when_monotonic_clock_paused(self):
         wall = [100_000_000_000]
         self.reader.wall_clock = lambda: wall[0]
@@ -103,9 +157,6 @@ class MakoHUDTests(unittest.TestCase):
         self.assertEqual(self.reader.read()['status'], 'waiting')
 
     def test_focused_pid_falls_back_to_session_user_when_x_denies_root(self):
-        import subprocess
-        from unittest import mock
-        import mako_hud
         reply = ('GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 69206017\n'
                  'GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = '
                  '69206017, 3561900974, 44954, 31457333, 769, 2945\n')
@@ -137,8 +188,8 @@ class MakoHUDTests(unittest.TestCase):
             self.assertEqual(mako_hud._focused_pid(), 44954)
 
     def test_counter_timestamp_slightly_ahead_of_sample_clock_is_measured(self):
-        # The focus xprop query runs between taking the sample clock and
-        # reading the counters, so a live writer can sit just past that mark.
+        # Directory and lock checks can delay reads after taking the sample
+        # clock, so a live writer can sit just past that mark.
         self.write(stamp=self.now + 500_000_000)
         self.reader.read()
         self.now += 1_000_000_000
@@ -151,9 +202,11 @@ class MakoHUDTests(unittest.TestCase):
         self.write(50, 90, 130, seq=6, stamp=self.now + 30_000_000_000)
         self.assertEqual(self.reader.read()['status'], 'waiting')
 
-    def test_status_json_with_non_object_shapes_does_not_terminate_sampling(self):
+    def test_invalid_sidecar_keeps_sampling_with_zero_area(self):
         shapes = ('[]', '{"spatial_scaling": null}', '{"spatial_scaling": [1920, 1080]}',
-                  '"text"', '{"spatial_scaling": {"source_width": "1920", "source_height": 1080}}')
+                  '"text"', '{"spatial_scaling": {"source_width": "1920", "source_height": 1080}}',
+                  '{"spatial_scaling": {"source_width": -3840, "source_height": -2160}}',
+                  '[' * 20_000 + ']' * 20_000)
         for bad in shapes:
             for existing in self.root.iterdir():
                 existing.unlink()
@@ -166,8 +219,8 @@ class MakoHUDTests(unittest.TestCase):
             self.write(40, 80, 120, seq=4)
             (self.root / '100-200-frame-generation-7.json').write_text(bad)
             sample = self.reader.read()
-            self.assertEqual(sample['status'], 'measured', bad)
-            self.assertEqual(sample['area'], 0, bad)
+            self.assertEqual(sample['status'], 'measured', bad[:100])
+            self.assertEqual(sample['area'], 0, bad[:100])
 
     def test_counter_reset_discards_cached_rate_and_warms_up_again(self):
         self.write()
@@ -196,11 +249,8 @@ class MakoHUDTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_setpriv_preferred_over_runuser_for_root_focus_query(self):
-        import subprocess
         import sys
         import types
-        from unittest import mock
-        import mako_hud
         reply = ('GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 69206017\n'
                  'GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = '
                  '69206017, 3561900974, 44954, 31457333, 769, 2945\n')

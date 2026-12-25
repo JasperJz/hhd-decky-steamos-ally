@@ -1,6 +1,8 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -23,9 +25,20 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(manifest['name'], 'Handheld Daemon')
                 self.assertIn('root', manifest['flags'])
                 self.assertNotIn('api_version', manifest)
-                compile(z.read('hhd-decky/main.py'), 'main.py', 'exec')
+                # The stable store reads the release tag, while installed
+                # copies report package.json. Publish the same three numbers.
+                package_info = json.loads(z.read('hhd-decky/package.json'))
+                version = package_info['version']
+                self.assertRegex(version, r'^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\Z')
+                self.assertEqual(archive.name, f'hhd-decky-{version}.zip')
                 z.extractall(Path(output) / 'unpacked')
-                self.assertTrue((Path(output) / 'unpacked/hhd-decky/dist/index.js').is_file())
+                plugin = Path(output) / 'unpacked/hhd-decky'
+                self.assertTrue((plugin / 'dist/index.js').is_file())
+                # Isolate imports so files from the source checkout cannot mask
+                # a missing module in a user's ZIP. Never initialize hardware.
+                subprocess.run([sys.executable, '-I', '-B', '-c',
+                                "import runpy; runpy.run_path('main.py')['Plugin']"],
+                               cwd=plugin, check=True)
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual((Path(output) / 'SHA256SUMS').read_text().split()[0], digest)
             original = archive.read_bytes()

@@ -15,16 +15,21 @@
 
 ## 功能与修复
 
-- 性能监控：独立 MangoHud 页面，57 个显示项目按帧率、CPU、GPU、内存、电池与系统分组；点击开关即写入当前 MangoApp 配置并重载，无需重启游戏。保留字体和布局，首次修改备份为 `output-hud.conf.before-hhd-manager`，重载失败恢复配置。部分指标依赖硬件／游戏支持。MAKO 输入和提交输出显示为 `INPUT 30 -> OUT 120`。需要本地 MAKO 5.0.0 帧计数扩展（schema 1），不再依赖诊断日志或倍率推算。仅采样当前前台游戏的活跃进程与主要交换链；MAKO 未加载、旧引擎没有计数接口或前台无法确认时显示 `INPUT N/A`，初始化或采样暂停时显示 `INPUT --`，系统 FPS 独立保留。这里的 OUT 是成功提交的输出，不等同于屏幕实际显示；游戏内置 FG 也可能已包含在 INPUT 中。
-
+- 首页点铅笔，从 12 项指标里选 2 到 4 项，按选中顺序显示并保存到本机。默认显示 GPU 温度、CPU 温度、PL1 和双风扇转速。还可选择电量、放电功率、预计续航、充电状态、充电上限、PL2、FPPT 和自定义 TDP。
+- 「功耗与电池」会显示整机放电功率和预计剩余分钟数。续航优先采用电池报告的时间，缺失时按当前耗电速度估算，会随游戏负载和屏幕亮度变化。充电时或数据不足时概览显示「—」。功耗模式按钮直接打开功耗设置，预设模式下寄存器可能保留上次自定义的数值。
+- 在「后台设置 → 插件界面语言」选择自动、简体中文、繁體中文或 English。自动模式跟随 HHD，HHD 选「系统」时跟随 Steam 网页界面的语言。手动选择保存在本地，适用于插件界面和性能监控选项，不修改 HHD 的语言或硬件配置。设备设置的名称与说明仍由 HHD 提供。
+- 性能监控默认显示 14 个常用项和其他已启用项。打开「显示全部 57 项」可查看完整列表，底部可展开说明或重读 MangoApp 配置。切换列表范围不会修改配置。监控选项使用当前插件语言，无需额外读取 HHD。
+- 单项开关即时写入并重载 MangoApp 配置，保留字体和布局。首次修改按原始字节备份为 `output-hud.conf.before-hhd-manager`，重载失败时原子恢复本次修改前的文件。部分指标依赖硬件或游戏支持。
+- MAKO 输入和提交输出显示为 `INPUT 30 -> OUT 120`。需要本地 MAKO 5.0.0 帧计数扩展（schema 1）。仅采样当前前台游戏的活跃进程和主要交换链。MAKO 未加载、旧引擎没有计数接口或前台无法确认时显示 `INPUT N/A`，初始化或采样暂停时显示 `INPUT --`。系统 FPS 独立保留。OUT 统计成功提交的输出，实际显示帧数可能不同。INPUT 可能已包含游戏内置插帧。
+- MAKO 采样保持每秒一次，输出文字未变化时复用已有文件。退出插件先停止发布，避免延迟返回的旧读数覆盖新数据。
 - TDP、短时功耗上限、CPU 动态加速、GPU 频率、风扇及充电上限。
 - RGB 与启动/充电灯效集中在灯光页；移除独立手柄调校入口。触屏手势和上划弹出 Steam 键盘保留，手柄组合快捷键收进高级选项。只精简前端，不删除 HHD 后台的输入处理，也不改变已有映射。
-- 配置保存、应用、删除；危险动作要求第二次点击确认。
-- 11 个模块按性能与续航、画面与灯光、操作与管理、维护分组，使用两列 grid、统一线条图标和设备概览卡片；每组落单入口横跨两列。子页面拦截 B 返回事件并返回模块首页；首页沿用 Decky 返回行为。切页时移交焦点，返回时聚焦刚才的入口；轮询不重置焦点。页面和设置状态在 Steam 快捷菜单卸载/重新挂载后保留。返回边界有本地回归测试，Steam 实机焦点与布局待验收。
-- 设置写入串行、滑块修改合并提交，写后等待后台读回确认。
+- 保存配置前先读取当前后台状态。读取失败会中止保存。覆盖同名配置、应用和删除都需要再次点击确认，改名、切换配置或关闭快捷菜单会撤销待确认的操作。
+- 11 个模块分为性能与续航、画面与灯光、操作与管理、维护四组。在子页面按 B 或点带箭头的标题回到模块首页，焦点返回原入口。首页沿用 Decky 的返回行为。轮询不会重置焦点。
+- 设置写入串行，连续拖动滑块会合并提交。写后等待后台读回确认，较早发出的轮询结果不会覆盖新值。
 - 调整 TDP 自动进入自定义模式，并核对实际硬件上限；可一键固定 15W。完整配置保存不再受单次修改 64 项限制，配置应用也逐项确认。
 - 设置定义按版本缓存，常规刷新数据从约 40KB 减少至 3.7KB。
-- 只在插件页面挂载时轮询；主页和 HHD 控制页每 4 秒读取状态，调色／HUD／配置页暂停无关的 HHD 定时读取（页面挂载时仍同步一次，手动刷新保留）。只在设置定义、设置值或硬件读数变化时发布新数据，忽略每次变化的后台时间戳；离开插件后停止轮询。
+- 只在插件页面挂载时轮询。主页、概览编辑、功耗、CPU/GPU、风扇和诊断页每 4 秒刷新，灯光、快捷键、系统操作和后台设置页每 12 秒刷新。调色、HUD、配置页不启动定时读取，首次挂载、手动刷新和配置保存或应用时仍按需读取。只有设置定义、设置值或硬件读数变化时才发布新数据。
 - 不常驻第二个 Electron 界面，不自行接管硬件控制循环。
 - 屏幕色彩：原生、自然增强、鲜艳（饱和度 120 / 对比度 10）、柔和鲜艳，以及手动调节。通过 Gamescope 17³ LUT 应用 SDR 调色，不主动强制 GPU 合成。
 - 调色滑块合并提交，LUT 缓存到磁盘（最多保留约 16 份）。调色恢复采用事件钩子：插件加载、Steam 启动完成、界面模式变化、游戏启动／退出和睡眠唤醒时，重新应用已启用的调色；集中到来的事件合并处理，卸载时注销钩子。无后台定时检查或周期补发；关闭调色时不发送 LUT。若事件发生时 Gamescope 尚未就绪，记录错误并等待下一个事件或手动调整，不进行定时重试。事件接口缺失时跳过该钩子，具体 Steam 版本需实机验证。
@@ -51,6 +56,9 @@
 node tools/build.js
 python -m unittest discover -s tests -v
 node tests/test_frontend.js
+node tests/test_frontend_refresh.js
+node tests/test_panel_lifecycle.js
+node tests/test_overview.js
 ```
 
 `index.js` 是前端源码，构建复制到 `dist/index.js`。`main.py` 是 Decky Python 后端。测试中的 schema 来自已验证版本，state 使用默认值生成，不包含用户真实配置。
@@ -145,7 +153,7 @@ sudo systemctl restart hhd-power
 
 原 HHD 文件备份在 `/var/lib/hhd-trial/desktop-keyboard-plugin-original.py`。恢复该文件到 HHD 的 `plugins/plugin.py` 并重启 `hhd-power` 即可撤回。HHD 重装或升级后需要重新应用此可选补丁；旧版本 Release 不包含它。
 
-105 个后台控制路径验证、100 个可见前端回调与页面重新挂载测试通过。掌机上已验证分类切换、RGB 提交，以及 TDP、CPU boost、充电上限、风扇模式、GPU 频率和配置 CRUD。
+当前测试覆盖 105 个后台控制路径、75 个可见前端回调和页面重新挂载。0.3.1 在 ROG Ally 上验证了 11 个模块的进出、概览编辑与焦点恢复、监控列表切换，以及临时配置的保存、读回、覆盖保护和删除。此前的设备测试还验证过 RGB、TDP、CPU boost、充电上限、风扇模式、GPU 频率和配置应用。本轮没有重复写入这些硬件设置。
 
 短时采样中 Decky 插件进程约 17MiB PSS，CPU 约占单核 0.2%；HHD 核心约 41MiB / 单核 2.2%。这些是特定设备上的观察，不包括 Steam 前端增量内存，不保证零帧率影响，也不证明无长期泄漏。关闭页面后轮询停止已实测。
 
@@ -180,12 +188,16 @@ MAKO FPS 由 Decky 后端每秒采样并原子写入短文本，MangoHud 只执�
 
 ## Features
 
+- Use the pencil in Overview to choose two to four readings from twelve options. The panel remembers the selection order. The mode button opens power settings. Under a preset, power registers may retain previous custom limits.
+- Battery draw and estimated time left are available during discharge. The estimate uses the battery's reported time when available or the current discharge rate. It varies with load. Missing readings appear as a dash.
+- In **Daemon settings → Plugin language**, choose Automatic, 简体中文, 繁體中文 or English. Automatic follows HHD and uses the Steam webview language when HHD is set to System. The local choice covers plugin menus and overlay controls. Device setting names and descriptions still come from HHD.
+- Overlay edits use the current interface language without an extra HHD request. The first backup preserves the original bytes. A failed reload restores the exact pre-edit file atomically.
 - Power: TDP, short-term power limit, CPU boost, GPU frequency, fan curves, charge limit; automatic custom-mode switch and hardware-limit checks.
-- RGB and controller settings, including advanced boot/charge lighting options offered by the backend.
-- Profile save / apply / delete with two-step confirmation for destructive actions.
-- Performance page: 57 MangoHud overlay items grouped by category, applied live without restarting the game; merged MAKO raw → output FPS display for frame-gen diagnosis.
+- The Lights page includes boot and charging effects. Touch gestures and controller shortcuts are available under Gestures & shortcuts.
+- Saving over an existing profile, applying it or deleting it requires a second press. Changing the name or selection cancels confirmation.
+- The performance overlay shows 14 common metrics plus enabled extras. Expand to all 57 options without changing the overlay. Toggle a metric to apply it live. The page includes MAKO input and output frame rates.
 - Screen color grading (native / natural / vivid / soft presets plus manual control) applied through a Gamescope 17³ LUT, with event-hooked restore on plugin load, Steam startup, mode changes, game start/exit and wake. Independent config in `~/.config/hhd-decky-color/`, with first-run import from the Screen Colors plugin (disable Screen Colors before enabling this feature).
-- Settings definitions cached per backend version; status polled only while the plugin page is mounted.
+- The panel polls every 4 seconds on live hardware pages and every 12 seconds on settings pages. Color, overlay and profile pages only read on demand. Saving a profile first fetches the current daemon state.
 
 ## Prerequisite: HHD backend
 

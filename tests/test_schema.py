@@ -5,6 +5,15 @@ import asyncio
 from unittest.mock import patch
 schema=json.loads(Path(__file__).parent.joinpath('fixtures/schema.json').read_text(encoding='utf-8'))
 defs=definitions(schema)
+
+
+async def start_test_plugin():
+    # Running the suite on a handheld must not import live color settings or
+    # start a sampler that writes to the active game's HUD.
+    with patch('main.ScreenColor'), patch('main.PerformanceHUD.status', return_value={'enabled': False}):
+        await Plugin._main(Plugin)
+
+
 class Tests(unittest.TestCase):
     def test_every_control_definition_validates(self):
         tested=0
@@ -26,6 +35,61 @@ class Tests(unittest.TestCase):
     def test_update_is_blocked(self):
         for path in MAINTENANCE:
             with self.assertRaises(ValueError):validate(schema,[{'path':path,'value':True}])
+
+    def test_invalid_batch_never_reaches_hardware(self):
+        first = {'path': 'hhd.settings.rgb', 'value': False}
+        for batch in (None, {}, [], [False], [{'path': []}], [{'path': 'x'}],
+                      [first, dict(first, value=True)], [first] * 65):
+            with self.subTest(batch=batch), patch('main.request') as request:
+                response = asyncio.run(Plugin().apply(batch))
+                self.assertFalse(response['ok'])
+                request.assert_not_called()
+
+    def test_profile_actions_require_explicit_boolean_and_name(self):
+        with patch('main.request') as request:
+            for action in ('apply', 'del'):
+                for confirmed in ('false', 'yes', 1, {}, None):
+                    response = asyncio.run(Plugin().profiles(action, 'Profile', confirmed=confirmed))
+                    self.assertFalse(response['ok'])
+                for name in (None, 1, {}, ' ', 'bad/name'):
+                    response = asyncio.run(Plugin().profiles(action, name, confirmed=True))
+                    self.assertFalse(response['ok'])
+            request.assert_not_called()
+
+    def test_option_values_keep_their_json_type(self):
+        sample = {'mode': {'type': 'multiple', 'options': {'1': 'One'}},
+                  'speed': {'type': 'discrete', 'options': [0, 1, 2]}}
+        for key, value in [('mode', 1), ('speed', True), ('speed', False)]:
+            with self.assertRaises(ValueError):
+                validate(sample, [{'path': key, 'value': value}])
+
+    def test_maintenance_uses_last_snapshot_language_without_extra_state_reads(self):
+        plugin = Plugin()
+        for locale, message in [('C', 'maintenance updater'), ('zh_TW', '內建更新'), ('zh_CN', '内置更新')]:
+            state = {'version': locale, 'hhd': {'settings': {'language': locale}}}
+            def fake(method, endpoint, data=None):
+                self.assertEqual(method, 'GET')
+                return {'settings': schema, 'sections': {}, 'state': state}[endpoint]
+            with self.subTest(locale=locale), patch('main.request', side_effect=fake) as request, \
+                    patch('main.hardware', return_value={}):
+                plugin._snapshot()
+                request.reset_mock()
+                with self.assertRaisesRegex(ValueError, message):
+                    plugin._apply([{'path': 'hhd.settings.update_stable', 'value': True}])
+                request.assert_called_once_with('GET', 'settings')
+
+    def test_ordinary_write_keeps_readback_but_skips_language_lookup(self):
+        events = []
+        state = {'version': 'test', 'hhd': {'settings': {'language': 'C', 'rgb': True}}}
+        def fake(method, endpoint, data=None):
+            events.append((method, endpoint))
+            return {'settings': schema, 'sections': {}, 'state': state}[endpoint]
+        with patch('main.request', side_effect=fake), patch('main.hardware', return_value={}):
+            result = Plugin()._apply([{'path': 'hhd.settings.rgb', 'value': True}])
+        self.assertTrue(result['ok'])
+        self.assertEqual(events[:3], [('GET', 'settings'), ('POST', 'state'), ('GET', 'state')])
+        self.assertEqual(events.count(('GET', 'state')), 1)
+
     def test_advanced_controls_not_omitted(self):
         self.assertIn('controllers.rog_ally.rgb_boot',defs)
         self.assertIn('controllers.rog_ally.rgb_charging',defs)
@@ -35,7 +99,7 @@ class Tests(unittest.TestCase):
         def fake(method,endpoint,data=None):
             return {'settings':schema,'state':state,'sections':{'tdp':'TDP'}}[endpoint]
         async def check():
-            await Plugin._main(Plugin)
+            await start_test_plugin()
             result=await Plugin.snapshot(Plugin)
             self.assertTrue(result['ok'],result)
             result=await Plugin.apply(Plugin,[{'path':'tdp.asus.tdp_v2.custom.tdp','value':14}])
@@ -48,6 +112,7 @@ class Tests(unittest.TestCase):
         saved=[]
         def fake(method,endpoint,data=None):
             if endpoint=='settings':return schema
+            if endpoint=='profile/list':return []
             saved.append(data);return None
         async def check():
             result=await Plugin().profiles('set','Regression Profile',state)
@@ -56,6 +121,23 @@ class Tests(unittest.TestCase):
         flattened={p for p in defs if __import__('main').get_path(saved[0],p) is not None}
         self.assertGreater(len(flattened),64)
         self.assertTrue(all(defs[p]['type']!='action' for p in flattened))
+
+    def test_profile_overwrite_needs_explicit_confirmation(self):
+        state=json.loads(Path(__file__).parent.joinpath('fixtures/state.json').read_text())
+        writes=[]
+        def fake(method,endpoint,data=None):
+            if endpoint=='settings':return schema
+            if endpoint=='profile/list':return ['Existing']
+            writes.append(endpoint)
+        with patch('main.request',side_effect=fake):
+            for flag in (None,False,'true',1):
+                result=asyncio.run(Plugin().profiles('set','Existing',state,confirmed=flag))
+                self.assertFalse(result['ok'])
+                self.assertIn('覆盖',result['error'])
+            self.assertEqual(writes,[])
+            result=asyncio.run(Plugin().profiles('set','Existing',state,confirmed=True))
+            self.assertTrue(result['ok'])
+            self.assertEqual(writes,['profile/set?profile=Existing'])
 
     def test_tdp_edit_activates_custom_and_checks_hardware(self):
         from main import get_path
@@ -107,7 +189,7 @@ class Tests(unittest.TestCase):
         def fake(method,endpoint,data=None):
             return {'settings':schema,'state':state,'sections':{'tdp':'TDP'}}[endpoint]
         async def check():
-            await Plugin._main(Plugin)
+            await start_test_plugin()
             full=await Plugin.snapshot(Plugin)
             self.assertIn('settings',full)
             cached=await Plugin.snapshot(Plugin,known_version='fixture-version')

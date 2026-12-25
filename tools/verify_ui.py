@@ -38,11 +38,29 @@ def screenshot(name):
     (out / (name + '.png')).write_bytes(base64.b64decode(result['data']))
 
 
+def scroll_to_top():
+    # Steam's sticky title overlays the status row with scrollIntoView(start).
+    evaluate("""(()=>{
+        let el=document.querySelector('[data-hhd-page]');
+        while(el && el.scrollHeight<=el.clientHeight+2) el=el.parentElement;
+        if(el) el.scrollTop=0;
+    })()""")
+    time.sleep(.2)
+
+
+def wait_for(expression, timeout=4):
+    deadline = time.monotonic() + timeout
+    while not evaluate(expression):
+        if time.monotonic() >= deadline:
+            raise AssertionError('Timed out waiting for ' + expression)
+        time.sleep(.1)
+
+
 out = Path('/home/deck/.local/state/hhd-recovery/ui-audit')
 out.mkdir(parents=True, exist_ok=True)
 call('Runtime.enable', {})
 if evaluate("document.querySelector('[data-hhd-page]')?.dataset.hhdPage") != 'home':
-    evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent.includes('返回模块'))?.click()")
+    evaluate("document.querySelector('[data-hhd-back]')?.click()")
     time.sleep(.3)
 ids = evaluate("[...document.querySelectorAll('[data-hhd-module]')].map(e=>e.dataset.hhdModule)")
 assert len(ids) == 11 and '__hud' in ids, ids
@@ -53,21 +71,45 @@ for i, rect in enumerate(rects):
     for other in rects[i + 1:]:
         assert (rect['right'] <= other['left'] + 1 or other['right'] <= rect['left'] + 1
                 or rect['bottom'] <= other['top'] + 1 or other['bottom'] <= rect['top'] + 1), (rect, other)
+# Steam's native button padding can shrink an SVG to zero without overflowing
+# the button. Measure the glyph itself, including when it has gamepad focus.
+edit = "document.querySelector('[data-hhd-edit]')"
+evaluate(edit + ".focus()")
+time.sleep(.2)
+size = evaluate(edit + ".querySelector('svg').getBoundingClientRect().toJSON()")
+assert size['width'] >= 14 and size['height'] >= 14, size
+scroll_to_top()
 screenshot('home')
+evaluate(edit + ".click()")
+time.sleep(.3)
+assert evaluate("document.querySelector('[data-hhd-page]')?.dataset.hhdPage") == '__overview'
+assert evaluate("!!document.querySelector('[data-hhd-metrics-reset]')")
+screenshot('overview')
+evaluate("document.querySelector('[data-hhd-back]').click()")
+time.sleep(.3)
+assert evaluate("document.activeElement === " + edit), 'Focus should return to the overview editor'
+print('PASS overview editor, pencil size and return focus', flush=True)
 report = []
 for module in ids:
     evaluate("(()=>{const b=document.querySelector('[data-hhd-module=\"" + module + "\"]');b.scrollIntoView({block:'center'});b.click();})()")
     time.sleep(.4)
     assert evaluate("document.querySelector('[data-hhd-page]')?.dataset.hhdPage") == module
-    text = evaluate("document.querySelector('[data-hhd-page]').innerText")
-    assert '返回模块' in text, module
-    assert '设置分类' not in text, module
+    assert evaluate("document.querySelectorAll('[data-hhd-page] [data-hhd-back]').length") == 1, module
+    assert evaluate("document.querySelectorAll('[data-hhd-page] [data-hhd-grid]').length") == 0, module
+    if module == '__hud':
+        wait_for("!!document.querySelector('[data-hhd-hud-reload]')")
+        help_button = "document.querySelector('[data-hhd-hud-help]')"
+        assert evaluate(help_button + ".getAttribute('aria-expanded')") == 'false'
+        for expected in ('true', 'false'):
+            evaluate(help_button + ".click()")
+            time.sleep(.12)
+            assert evaluate(help_button + ".getAttribute('aria-expanded')") == expected
     # Validate every visible interactive control fits horizontally inside the page.
     overflow = evaluate("(()=>{const p=document.querySelector('[data-hhd-page]'),r=p.getBoundingClientRect();return [...p.querySelectorAll('button,input,[role=slider]')].filter(e=>{const b=e.getBoundingClientRect();return b.width>0&&(b.left<r.left-2||b.right>r.right+2)}).map(e=>({text:e.textContent,rect:e.getBoundingClientRect().toJSON(),page:r.toJSON()}))})()")
     assert not overflow, (module, overflow)
-    evaluate("document.querySelector('[data-hhd-page]').scrollIntoView({block:'start'})")
+    scroll_to_top()
     screenshot(module)
-    evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent.includes('返回模块')).click()")
+    evaluate("document.querySelector('[data-hhd-back]').click()")
     time.sleep(.2)
     assert evaluate("document.querySelector('[data-hhd-page]')?.dataset.hhdPage") == 'home'
     report.append({'module': module, 'navigation': 'passed', 'horizontal_layout': 'passed'})

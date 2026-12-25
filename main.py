@@ -11,9 +11,20 @@ from urllib.parse import urlencode
 # Decky's frozen backend may only put py_modules on the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from screen_color import ScreenColor
-from performance_hud import PerformanceHUD
+from performance_hud import PerformanceHUD, hud_lang
 
 MAINTENANCE = {'hhd.settings.update_stable', 'hhd.settings.update_beta'}
+# User-facing backend errors follow HHD's own language so the plugin never
+# mixes a Chinese sentence into an English deck. HHD uses 'C' for English.
+MAINTENANCE_TEXT = {
+    'zh_CN': '此 SteamOS 安装请使用维护更新，内置更新会破坏依赖',
+    'zh_TW': '此 SteamOS 安裝請使用維護更新，內建更新會破壞依賴',
+    'C': 'Use the maintenance updater on this SteamOS install; the built-in self-update breaks dependencies',
+}
+
+
+def maintenance_text(locale):
+    return MAINTENANCE_TEXT.get(hud_lang(locale), MAINTENANCE_TEXT['C'])
 
 
 class HHDConnection(http.client.HTTPConnection):
@@ -67,15 +78,28 @@ def definitions(schema):
     return out
 
 
-def validate(schema, changes, max_changes=64):
-    defs = definitions(schema)
+def check_changes(changes, max_changes):
     if not isinstance(changes, list) or not 1 <= len(changes) <= max_changes:
         raise ValueError('修改列表无效')
+    paths = set()
+    for change in changes:
+        if not isinstance(change, dict) or 'value' not in change or not isinstance(change.get('path'), str):
+            raise ValueError('修改列表无效')
+        if change['path'] in paths:
+            # A nested POST would keep only the last value, leaving the first
+            # one impossible to acknowledge after hardware was already changed.
+            raise ValueError('重复设置：' + change['path'])
+        paths.add(change['path'])
+
+
+def validate(schema, changes, max_changes=64, locale=None):
+    check_changes(changes, max_changes)
+    defs = definitions(schema)
     tree = {}
     for change in changes:
         path, value = change['path'], change['value']
         if path in MAINTENANCE:
-            raise ValueError('此 SteamOS 安装请使用维护更新，内置更新会破坏依赖')
+            raise ValueError(maintenance_text(locale))
         node = defs.get(path)
         if not node:
             raise ValueError('当前设备没有此设置：' + path)
@@ -85,9 +109,9 @@ def validate(schema, changes, max_changes=64):
         elif kind == 'int':
             valid = type(value) is int and node['min'] <= value <= node['max']
         elif kind == 'multiple':
-            valid = str(value) in node.get('options', {})
+            valid = isinstance(value, str) and value in node.get('options', {})
         elif kind == 'discrete':
-            valid = value in node.get('options', [])
+            valid = any(type(value) is type(option) and value == option for option in node.get('options', []))
         else:
             valid = False
         if not valid:
@@ -100,25 +124,84 @@ def validate(schema, changes, max_changes=64):
     return tree
 
 
-def hardware():
+def hardware(sysfs=Path('/sys'), *, power_only=False):
+    """Read one set of sysfs values. Hardware can disappear during a read."""
     def read(p):
         try:
-            return Path(p).read_text().strip()
+            return p.read_text(encoding='utf-8').strip() or None
         except (OSError, ValueError):
             return None
-    base = '/sys/devices/platform/asus-nb-wmi/'
-    result = {key: read(base + key) for key in ('ppt_fppt', 'ppt_pl2_sppt', 'ppt_pl1_spl')}
-    result['cpu_boost'] = read('/sys/devices/system/cpu/cpufreq/boost')
-    for p in Path('/sys/class/power_supply').glob('BAT*/charge_control_end_threshold'):
-        result['charge_limit'] = read(p)
-    for p in Path('/sys/class/hwmon').glob('hwmon*'):
+
+    def devices(folder, pattern):
+        try:
+            return sorted((sysfs / 'class' / folder).glob(pattern))
+        except OSError:
+            return []
+
+    def discharge(pack):
+        # sysfs supplies µW, µWh, µA, µAh, µV and seconds. Reject unknown
+        # firmware values and implausible readings for a handheld battery.
+        def number(name, low=1, high=300_000_000):
+            raw = read(pack / name)
+            if not raw or len(raw) > 9 or not raw.isdecimal():
+                return None
+            value = int(raw)
+            return value if low <= value <= high and value != 65535 else None
+
+        def minutes(unit, rate):
+            left = number(unit + '_now')
+            if not left or left > 24 * rate:
+                return None
+            full = number(unit + '_full')
+            if full and left > full:
+                return None
+            return max(1, round(60 * left / rate))
+
+        power = number('power_now', low=1000)
+        seconds = number('time_to_empty_now', high=24 * 3600)
+        remaining = max(1, round(seconds / 60)) if seconds else None
+        if not remaining and power:
+            remaining = minutes('energy', power)
+        if not power or not remaining:
+            current = number('current_now', high=100_000_000)
+            if current and not remaining:
+                remaining = minutes('charge', current)
+            if current and not power:
+                voltage = number('voltage_now', 1_000_000, 60_000_000)
+                derived = current * voltage // 1_000_000 if voltage else 0
+                if 1000 <= derived <= 300_000_000:
+                    power = derived
+                    if not remaining:
+                        remaining = minutes('energy', power)
+        return (power + 500) // 1000 if power else None, remaining
+
+    base = sysfs / 'devices/platform/asus-nb-wmi'
+    result = {key: read(base / key) for key in ('ppt_fppt', 'ppt_pl2_sppt', 'ppt_pl1_spl')}
+    if power_only:
+        return result
+    result['cpu_boost'] = read(sysfs / 'devices/system/cpu/cpufreq/boost')
+    result['battery_power_mw'] = result['battery_minutes'] = None
+    # Keep charge, status and limit from one battery rather than mixing packs.
+    for p in devices('power_supply', 'BAT*'):
+        if read(p / 'present') == '0':
+            continue
+        battery = {'battery_capacity': read(p / 'capacity'), 'battery_status': read(p / 'status'),
+                   'charge_limit': read(p / 'charge_control_end_threshold')}
+        if any(value is not None for value in battery.values()):
+            result.update(battery)
+            if battery['battery_status'] == 'Discharging':
+                result['battery_power_mw'], result['battery_minutes'] = discharge(p)
+            break
+    for p in devices('hwmon', 'hwmon*'):
         name = read(p / 'name')
         if name == 'asus_custom_fan_curve':
             result['fan_custom'] = [read(p / ('pwm' + str(n) + '_enable')) for n in (1, 2)]
         elif name == 'asus':
             result['fan_rpm'] = [read(p / ('fan' + str(n) + '_input')) for n in (1, 2)]
-        elif name == 'amdgpu':
-            result['gpu_temp'] = read(p / 'temp1_input')
+        elif name in ('amdgpu', 'k10temp'):
+            key = 'gpu_temp' if name == 'amdgpu' else 'cpu_temp'
+            if result.get(key) is None:
+                result[key] = read(p / 'temp1_input')
     return result
 
 
@@ -126,36 +209,45 @@ class Plugin:
     async def _main(self):
         self.lock = asyncio.Lock()
         self.cache = None
+        self.hhd_locale = None
         self.screen = ScreenColor()
         self.performance_hud = PerformanceHUD()
         self.hud_task = None
+        self._closing = False
         try:
             Plugin._sync_hud_sampler(self, self.performance_hud.status())
         except (OSError, ValueError):
             pass
 
     async def _unload(self):
-        if getattr(self, 'hud_task', None):
-            self.hud_task.cancel()
-            try:
-                await self.hud_task
-            except asyncio.CancelledError:
-                pass
+        self._closing = True
+        task = getattr(self, 'hud_task', None)
+        self.hud_task = None
+        if task and not task.done():
+            # Decky can stop dispatching event-loop callbacks during shutdown.
+            # Retire the publisher synchronously before cancelling the reader.
+            self.performance_hud.stop_sampling()
+            task.cancel()
 
     def _sync_hud_sampler(self, status):
         running = getattr(self, 'hud_task', None)
-        wanted = status['enabled'] and status['selected'].get('mako_fps', False)
+        wanted = (not getattr(self, '_closing', False) and status['enabled']
+                  and status['selected'].get('mako_fps', False))
         if wanted and (running is None or running.done()):
             self.hud_task = asyncio.create_task(self.performance_hud.sample_loop())
         elif not wanted and running:
+            self.performance_hud.stop_sampling()
             running.cancel()
             self.hud_task = None
 
-    async def hud(self, changes=None, enabled=None):
+    async def hud(self, changes=None, enabled=None, locale=None):
         try:
+            # Only the UI can resolve HHD's "system" setting to Steam's locale.
+            # A local MangoApp edit must also work during a daemon restart.
+            lang = hud_lang(locale or getattr(self, 'hhd_locale', None))
             if changes is None and enabled is None:
-                return await asyncio.to_thread(self.performance_hud.status)
-            status = await asyncio.to_thread(self.performance_hud.update, changes, enabled)
+                return await asyncio.to_thread(self.performance_hud.status, lang)
+            status = await asyncio.to_thread(self.performance_hud.update, changes, enabled, lang=lang)
             Plugin._sync_hud_sampler(self, status)
             return status
         except Exception as e:
@@ -175,6 +267,7 @@ class Plugin:
     def _snapshot(self):
         state = request('GET', 'state')
         version = state.get('version')
+        self.hhd_locale = get_path(state, 'hhd.settings.language')
         if not getattr(self, 'cache', None) or self.cache[0] != version:
             self.cache = (version, request('GET', 'settings'), request('GET', 'sections'))
         return {'state': state, 'settings': self.cache[1], 'sections': self.cache[2],
@@ -191,13 +284,14 @@ class Plugin:
             return {'ok': False, 'error': 'HHD 后台未响应：' + str(e)}
 
     def _apply(self, changes, activate_tdp=True):
+        check_changes(changes, 64)
         schema = request('GET', 'settings')
         # Editing a custom wattage must activate that mode; inactive values are
         # otherwise accepted by the API while the hardware stays at its preset.
         if activate_tdp and any(c.get('path') == 'tdp.asus.tdp_v2.custom.tdp' for c in changes):
             changes = [c for c in changes if c.get('path') != 'tdp.asus.tdp_v2.mode']
             changes = [*changes, {'path': 'tdp.asus.tdp_v2.mode', 'value': 'custom'}]
-        payload = validate(schema, changes)
+        payload = validate(schema, changes, locale=getattr(self, 'hhd_locale', None))
         state = request('POST', 'state', payload)
         # Actions automatically return to false; ordinary values must read back exactly.
         defs = definitions(schema)
@@ -221,7 +315,7 @@ class Plugin:
             boost = get_path(state, 'tdp.asus.tdp_v2.custom.boost')
             # The driver debounces hardware writes after the API acknowledgement.
             for _ in range(25):
-                hw = hardware()
+                hw = hardware(power_only=True)
                 keys = ('ppt_pl1_spl',) if boost else ('ppt_pl1_spl', 'ppt_pl2_sppt', 'ppt_fppt')
                 if all(str(hw.get(k)) == str(target) for k in keys):
                     break
@@ -248,9 +342,9 @@ class Plugin:
     async def _profiles(self, operation='list', name='', state=None, confirmed=False):
         if operation not in ('list', 'get', 'set', 'apply', 'del'):
             return {'ok': False, 'error': '配置操作无效'}
-        if operation in ('apply', 'del') and not confirmed:
+        if operation in ('apply', 'del') and confirmed is not True:
             return {'ok': False, 'error': '请确认配置操作'}
-        if operation != 'list' and not name.strip():
+        if operation != 'list' and (not isinstance(name, str) or not name.strip()):
             return {'ok': False, 'error': '请输入配置名称'}
         if operation != 'list' and re.sub(r'[^ a-zA-Z0-9]+', '', name) != name:
             return {'ok': False, 'error': 'HHD 配置名称仅支持英文字母、数字和空格'}
@@ -273,7 +367,8 @@ class Plugin:
                 ]
                 if not changes:
                     raise ValueError('配置中没有可应用的设置')
-                validate(schema, changes, max_changes=len(definitions(schema)))
+                validate(schema, changes, max_changes=len(definitions(schema)),
+                         locale=get_path(saved, 'hhd.settings.language'))
                 result = None
                 for start in range(0, len(changes), 64):
                     result = await asyncio.to_thread(Plugin._apply, self, changes[start:start + 64], False)
@@ -296,7 +391,16 @@ class Plugin:
                     value = get_path(state, path)
                     if value is not None:
                         selected.append({'path': path, 'value': value})
-                data = validate(schema, selected, max_changes=len(definitions(schema)))
+                data = validate(schema, selected, max_changes=len(definitions(schema)),
+                                locale=get_path(state, 'hhd.settings.language'))
+                # The menu may have been open while another client saved a
+                # profile. A new-name save must not silently replace it.
+                if confirmed is not True:
+                    existing = await asyncio.to_thread(request, 'GET', 'profile/list')
+                    if not isinstance(existing, list):
+                        raise ValueError('无法确认已有配置，未保存')
+                    if name in existing:
+                        raise ValueError('已有同名配置，请确认覆盖')
             result = await asyncio.to_thread(request, 'POST' if data else 'GET', endpoint, data)
             return {'ok': True, 'result': result}
         except Exception as e:

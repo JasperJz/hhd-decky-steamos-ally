@@ -1,4 +1,5 @@
 """MAKO-owned input/output counters. The system FPS display remains independent."""
+import heapq
 import json
 import os
 import re
@@ -10,7 +11,8 @@ from pathlib import Path
 
 MAGIC = 0x315350464F4B414D
 RECORD = struct.Struct('<12Q')
-IDENTITY = re.compile(r'(\d+)-(\d+)-frame-generation-(\d+)\.json\.frames$')
+# MAKO writes decimal PIDs. Zero is the unknown-focus sentinel, never a game.
+IDENTITY = re.compile(r'([1-9]\d*)-(\d+)-frame-generation-(\d+)\.json\.frames$', re.ASCII)
 MAX_AGE_NS = 4_000_000_000
 # The sample clock is taken before the xprop focus query and the counter read;
 # a live writer legitimately lands slightly after that mark.
@@ -20,6 +22,8 @@ SKEW_NS = 2_000_000_000
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
 _CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
+# Windows text mode treats 0x1A inside a binary frame record as EOF.
+_READ_FLAGS = os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC | getattr(os, 'O_BINARY', 0)
 
 
 def _held_lock(path):
@@ -27,7 +31,7 @@ def _held_lock(path):
     # O_NONBLOCK so a FIFO planted in the user-writable directory cannot park
     # the sampler on open(); it is a no-op for regular files.
     import fcntl
-    descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC)
+    descriptor = os.open(path, _READ_FLAGS)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             return False
@@ -41,8 +45,15 @@ def _held_lock(path):
         os.close(descriptor)
 
 
+def _frame_entries(root):
+    for path in root.glob('*-frame-generation-*.json.frames'):
+        match = IDENTITY.fullmatch(path.name)
+        if match:
+            yield path, match.groups()
+
+
 def _snapshot(path):
-    descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC)
+    descriptor = os.open(path, _READ_FLAGS)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size != RECORD.size:
@@ -67,7 +78,7 @@ def _sidecar_area(path):
     # sidecar lives in a deck-writable directory while the plugin runs as
     # root: never follow links, never read unbounded, never trust the shape.
     try:
-        descriptor = os.open(str(path)[:-7], os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC)
+        descriptor = os.open(str(path)[:-7], _READ_FLAGS)
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or info.st_size > 1_000_000:
@@ -81,10 +92,12 @@ def _sidecar_area(path):
         if not isinstance(extents, dict):
             return 0
         width, height = extents.get('source_width'), extents.get('source_height')
-        if isinstance(width, bool) or not isinstance(width, int) or isinstance(height, bool) or not isinstance(height, int):
+        # JSON booleans are also Python ints. Two negative dimensions would
+        # otherwise give a bogus positive area and win surface selection.
+        if not all(type(n) is int and n > 0 for n in (width, height)):
             return 0
         return width * height
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return 0
 
 
@@ -123,6 +136,8 @@ def _focused_pid():
                 properties[key.split('(')[0].strip()] = [int(x, 0) for x in
                     re.findall(r'0x[0-9a-fA-F]+|[0-9]+', value)]
         window = properties.get('GAMESCOPE_FOCUSED_WINDOW', [0])[0]
+        if not window:
+            return 0
         windows = properties.get('GAMESCOPE_FOCUSABLE_WINDOWS', [])
         for index in range(0, len(windows) - 2, 3):
             if windows[index] == window:
@@ -161,17 +176,18 @@ class FrameMetricsReader:
                 self.previous.clear()
                 self.samples.clear()
         self.last_clock = (now, wall)
-        paths = sorted(self.root.glob('*-frame-generation-*.json.frames'))[:64]
+        # Ignore malformed names before the 64-file budget. Keep a bounded
+        # selection instead of sorting the entire runtime directory.
+        entries = heapq.nsmallest(64, _frame_entries(self.root))
         # Filter to live owners before touching focus: dead-owner leftovers
         # must not spawn an xprop (or a privilege helper) every second.
         candidates = []
-        for path in paths:
+        for path, groups in entries:
             try:
-                match = IDENTITY.fullmatch(path.name)
+                identity = tuple(map(int, groups))
                 fields = _snapshot(path)
-                if not match or not fields or fields[:2] != (MAGIC, 1):
+                if not fields or fields[:2] != (MAGIC, 1):
                     continue
-                identity = tuple(map(int, match.groups()))
                 if fields[3:6] != identity or not self.live(Path(str(path)[:-7] + '.lock')):
                     continue
                 candidates.append((identity, path, fields))
@@ -194,7 +210,9 @@ class FrameMetricsReader:
                     continue
                 current[identity] = fields
                 old = self.previous.get(identity)
-                if old and fields[6] > old[6]:
+                # A delayed poll must not average a long pause into the
+                # reported rate. Both ends of the interval must be fresh.
+                if old and now - old[6] <= MAX_AGE_NS and fields[6] > old[6]:
                     elapsed = (fields[6] - old[6]) / 1_000_000_000
                     delta = [fields[n] - old[n] for n in (7, 8, 9)]
                     if min(delta) < 0:
@@ -214,8 +232,8 @@ class FrameMetricsReader:
                         # Input stalled; warm up again instead of echoing the
                         # pre-stall rate for up to 4 s.
                         self.samples.pop(identity, None)
-                elif old and fields[6] <= old[6]:
-                    # Writer clock regressed (file replay or reset): same.
+                elif old:
+                    # Expired baseline or stalled/rewound writer clock.
                     self.samples.pop(identity, None)
                 sample = self.samples.get(identity)
                 if sample and -SKEW_NS <= now - sample['timestamp'] <= MAX_AGE_NS:

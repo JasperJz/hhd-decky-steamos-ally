@@ -1,6 +1,6 @@
 {
   "name": "hhd-decky-steamos-ally",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Unofficial Decky frontend for Handheld Daemon (HHD) on SteamOS, maintained and device-tested for ROG Ally.",
   "author": "Jasper Zhao",
@@ -17,6 +17,6 @@
   ],
   "scripts": {
     "build": "node tools/build.js",
-    "test": "python -m unittest discover -s tests && node tests/test_frontend.js && node tests/test_frontend_refresh.js"
+    "test": "python -m unittest discover -s tests && node tests/test_frontend.js && node tests/test_frontend_refresh.js && node tests/test_panel_lifecycle.js && node tests/test_overview.js"
   }
 }
